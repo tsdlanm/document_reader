@@ -58,10 +58,12 @@ public final class PdfView extends View {
     private final ScaleGestureDetector scaleGestures;
     private final LruCache<Integer, Bitmap> cache;
     private final SparseBooleanArray pending = new SparseBooleanArray();
+    private final SparseBooleanArray stalePages = new SparseBooleanArray();
 
     /** Low-RAM phone: cache pages as RGB_565, half the memory of what PdfRenderer draws into. */
     private final boolean compact;
     private PdfEngine engine;
+    private boolean[] annotatedPages;
     private PdfAnnotations.Link[][] links;
     private OnLinkListener linkListener;
     /** Bumped when the page layout changes; renders started before are dropped. */
@@ -82,7 +84,7 @@ public final class PdfView extends View {
         if (atTop) sy = -px;
         invalidate();
     }
-    private volatile int wantFirst, wantLast = -1;
+    private volatile int visibleFirst, visibleLast = -1;
 
     private boolean scaling, flinging, draggingThumb;
     private float thumbGrab;
@@ -102,7 +104,7 @@ public final class PdfView extends View {
     /** For the render thread: the zoom wanted and the visible content area at that zoom. */
     private volatile float wantZoom, wantLeft, wantTop, wantRight, wantBottom;
 
-    private final PdfEngine.Wanted wanted = index -> index >= wantFirst && index <= wantLast;
+    private final PdfEngine.Wanted wanted = index -> index >= visibleFirst - 1 && index <= visibleLast + 1;
 
     private final PdfEngine.TileWanted tileWanted = t -> t.zoom == wantZoom
             && t.left < wantRight && t.left + t.w > wantLeft
@@ -220,14 +222,12 @@ public final class PdfView extends View {
         System.arraycopy(old.widths, 0, next.widths, 0, old.pageCount);
         System.arraycopy(old.heights, 0, next.heights, 0, old.pageCount);
         engine = next;
-        generation++;
+        annotatedPages = changed;
         pending.clear();
         pendingTiles.clear();
         if (!old.isMeasured()) next.measureRest(this::pageSizesChanged);
-        for (int i = 0; i < changed.length && i < tops.length; i++) {
-            if (!changed[i] || cache.get(i) == null) continue;
-            if (i >= wantFirst && i <= wantLast) request(i, true);
-            else cache.remove(i);
+        for (int i = 0; i < changed.length; i++) {
+            if (changed[i]) stalePages.put(i, true);
         }
         // Keep showing the sharp tiles of the changed pages until the new ones are drawn.
         for (Long key : tiles.snapshot().keySet()) {
@@ -300,6 +300,7 @@ public final class PdfView extends View {
 
     /** Stops rendering and frees memory. The engine is closed by its owner. */
     public void release() {
+        generation++;
         engine = null;
         cache.evictAll();
         dropTiles();
@@ -337,6 +338,7 @@ public final class PdfView extends View {
         viewW = w;
         viewH = h;
         if (widthChanged) {
+            generation++;
             cache.evictAll();
             pending.clear();
             dropTiles();
@@ -409,8 +411,8 @@ public final class PdfView extends View {
         if (engine == null || tops.length == 0) return;
         int first = pageAt(sy / zoom);
         int last = pageAt((sy + viewH) / zoom);
-        wantFirst = first - 1;
-        wantLast = last + 1;
+        visibleFirst = first;
+        visibleLast = last;
         for (int i = first; i <= last; i++) {
             pageRect(i, rect);
             Bitmap b = cache.get(i);
@@ -418,8 +420,8 @@ public final class PdfView extends View {
                 canvas.drawBitmap(b, null, rect, bitmapPaint);
             } else {
                 canvas.drawRect(rect, white);
-                request(i);
             }
+            if (b == null || stalePages.get(i)) request(i);
         }
         if (last + 1 < tops.length) request(last + 1);
         if (first > 0) request(first - 1);
@@ -571,14 +573,8 @@ public final class PdfView extends View {
         canvas.drawRoundRect(rect, w / 2, w / 2, thumbPaint);
     }
 
-    private void request(int i) {
-        request(i, false);
-    }
-
-    /** {@code again}: render even though a picture is cached, which stays until replaced. */
-    private void request(final int i, boolean again) {
-        if (engine == null || pending.get(i) || (!again && cache.get(i) != null)) return;
-        pending.put(i, true);
+    private void request(final int i) {
+        if (engine == null || pending.get(i) || (!stalePages.get(i) && cache.get(i) != null)) return;
         int w = Math.max(1, Math.round(ws[i]));
         int h = Math.max(1, Math.round(hs[i]));
         if ((long) w * h > MAX_PAGE_PIXELS) {
@@ -586,23 +582,45 @@ public final class PdfView extends View {
             w = Math.max(1, (int) (w * f));
             h = Math.max(1, (int) (h * f));
         }
-        final int expectedW = w;
+        boolean visible = i >= visibleFirst && i <= visibleLast;
+        int bitmapKb = Math.max(1, w * h * (compact ? 2 : 4) / 1024);
+        if (!visible && !roomForPrefetch(bitmapKb)) return;
+        pending.put(i, true);
         final PdfEngine e = engine;
         final int gen = generation;
         e.renderPage(i, w, h, compact, wanted, (index, bitmap) -> {
             if (gen != generation) return;
-            pending.delete(index);
+            boolean current = engine == e;
+            if (current) pending.delete(index);
+            boolean onScreen = index >= visibleFirst && index <= visibleLast;
             if (bitmap == null) {
-                if (engine == e && index >= wantFirst && index <= wantLast && !e.isClosed()) {
+                if (current && onScreen && !e.isClosed() && cache.get(index) == null) {
                     // Most likely out of memory: free space, the next draw retries.
                     cache.trimToSize(cache.size() / 2);
                 }
                 return;
             }
-            if (engine != e || bitmap.getWidth() != expectedW) return;
+            // An original render already in flight can fill a blank until the annotated one arrives.
+            if (!current && (!onScreen || cache.get(index) != null)) return;
+            if (!onScreen && !roomForPrefetch(bitmapKb)) return;
             cache.put(index, bitmap);
-            invalidate();
+            if (current) stalePages.delete(index);
+            else if (annotatedPages != null && index < annotatedPages.length && annotatedPages[index]) {
+                stalePages.put(index, true);
+            }
+            if (onScreen) invalidate();
         });
+    }
+
+    private boolean roomForPrefetch(int bitmapKb) {
+        int remainingKb = cache.maxSize() - bitmapKb;
+        for (int i = visibleFirst; i <= visibleLast; i++) {
+            // Reading visible entries promotes them above cached neighbours in the LRU.
+            Bitmap bitmap = cache.get(i);
+            if (bitmap == null) return false;
+            remainingKb -= Math.max(1, bitmap.getByteCount() / 1024);
+        }
+        return remainingKb >= 0;
     }
 
     // ------------------------------------------------------------- gestures
