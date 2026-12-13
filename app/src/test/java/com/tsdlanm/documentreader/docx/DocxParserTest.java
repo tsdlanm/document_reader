@@ -32,6 +32,26 @@ public class DocxParserTest {
     }
 
     @Test
+    public void resumeBodyPreservesNumberingOrderAndFinalSection() throws Exception {
+        try (ZipFile zip = TestFiles.zip("sample.docx");
+             DocxParser reader = DocxParser.open(zip, TestFiles.XML)) {
+            DocModel.Document partial = reader.next(1);
+            assertTrue(reader.hasMore());
+            while (reader.hasMore()) partial.append(reader.next(1), false);
+            DocModel.Document complete = DocxParser.parse(zip, TestFiles.XML);
+            assertEquals(complete.blocks.size(), partial.blocks.size());
+            assertEquals(complete.lastSection.pageWidth, partial.lastSection.pageWidth);
+            List<Paragraph> expected = paragraphs(complete);
+            List<Paragraph> actual = paragraphs(partial);
+            assertEquals(expected.size(), actual.size());
+            for (int i = 0; i < expected.size(); i++) {
+                assertEquals(expected.get(i).plainText(), actual.get(i).plainText());
+                assertEquals(expected.get(i).listPrefix, actual.get(i).listPrefix);
+            }
+        }
+    }
+
+    @Test
     public void parsesSampleDocument() throws Exception {
         try (ZipFile zip = TestFiles.zip("sample.docx")) {
             assertTrue(DocxParser.isDocx(zip));

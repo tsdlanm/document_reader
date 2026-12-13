@@ -9,6 +9,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class DocumentLimitsTest {
     private static final long MIB = 1024L * 1024;
@@ -32,16 +34,59 @@ public class DocumentLimitsTest {
                 return 64 * MIB + 65536 - out.size();
             }
         };
-        assertThrows(DocumentLimits.LowSpace.class, () -> DocumentLimits.copy(in, out, dir));
+        assertThrows(DocumentLimits.LowSpace.class, () -> new DocumentLimits.Storage(dir).copy(in, out, -1, new AtomicBoolean()));
         assertEquals(65536, out.size());
     }
 
     @Test
-    public void annotatedCopyCountsAppendedBytes() throws Exception {
-        File dir = storage(1024 * MIB);
-        DocumentLimits.checkSpace(dir, 512 * MIB - 1, 1);
-        assertThrows(DocumentLimits.TooLarge.class,
-                () -> DocumentLimits.checkSpace(dir, 512 * MIB, 1));
+    public void reserveHasFloorPercentageAndCeiling() throws Exception {
+        long[][] examples = {{100, 36}, {1024, 960}, {5120, 4864}, {20480, 19968}};
+        for (long[] example : examples) {
+            DocumentLimits.Storage space = new DocumentLimits.Storage(storage(example[0] * MIB));
+            space.require(example[1] * MIB);
+            assertThrows(DocumentLimits.LowSpace.class, () -> space.require(example[1] * MIB + 1));
+        }
+    }
+
+    @Test
+    public void knownSizeFailingPreflightReadsNothing() {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[1]);
+        DocumentLimits.Storage space = new DocumentLimits.Storage(storage(100 * MIB));
+        assertThrows(DocumentLimits.LowSpace.class, () ->
+                space.copy(in, new ByteArrayOutputStream(), 70 * MIB, new AtomicBoolean()));
+        assertEquals(1, in.available());
+    }
+
+    @Test
+    public void cancelledCopyWritesNothing() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        DocumentLimits.Storage space = new DocumentLimits.Storage(storage(2048 * MIB));
+        assertThrows(InterruptedIOException.class, () ->
+                space.copy(new ByteArrayInputStream(new byte[16]), out, 16, new AtomicBoolean(true)));
+        assertEquals(0, out.size());
+    }
+
+    @Test
+    public void reserveStaysFixedWhenFreeSpaceDrops() {
+        File dir = new File(".") {
+            private boolean initial = true;
+
+            @Override
+            public long getUsableSpace() {
+                if (!initial) return 200 * MIB;
+                initial = false;
+                return 5120 * MIB;
+            }
+        };
+        DocumentLimits.Storage space = new DocumentLimits.Storage(dir);
+        assertThrows(DocumentLimits.LowSpace.class, () -> space.require(1));
+    }
+
+    @Test
+    public void xmlLimitScalesWithHeap() {
+        assertEquals(64 * MIB, DocumentLimits.partLimit(64 * MIB));
+        assertEquals(256 * MIB, DocumentLimits.partLimit(256 * MIB));
+        assertEquals(512 * MIB, DocumentLimits.partLimit(2048 * MIB));
     }
 
     @Test

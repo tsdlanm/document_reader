@@ -37,7 +37,7 @@ import java.util.zip.ZipFile;
  * indents, lists, tables with borders, images, text boxes, page and section breaks, and headers
  * and footers. Footnotes and comments are ignored.
  */
-public final class DocxParser {
+public final class DocxParser implements DocModel.Reader {
 
     /** Run properties where null means "not set here, inherit". Colour 0 means automatic / none. */
     private static final class RunProps {
@@ -189,10 +189,21 @@ public final class DocxParser {
     }
 
     public static Document parse(ZipFile zip, XmlFactory xml) throws IOException, XmlPullParserException {
-        return new DocxParser(zip, xml).run();
+        try (DocxParser reader = open(zip, xml)) {
+            return reader.next(Integer.MAX_VALUE);
+        }
     }
 
-    private Document run() throws IOException, XmlPullParserException {
+    private ZipParts.Part body;
+    private int bodyDepth;
+
+    public static DocxParser open(ZipFile zip, XmlFactory xml) throws IOException, XmlPullParserException {
+        DocxParser reader = new DocxParser(zip, xml);
+        reader.openBody();
+        return reader;
+    }
+
+    private void openBody() throws IOException, XmlPullParserException {
         String main = ZipParts.mainPart(zip, xml, "word/document.xml");
         rels = ZipParts.rels(zip, main, xml);
         String stylesPart = "word/styles.xml";
@@ -245,20 +256,43 @@ public final class DocxParser {
         }
         if (footnotesPart != null) parseFootnotes(footnotesPart);
 
-        List<Block> blocks = new ArrayList<>();
-        ZipParts.Part dp = ZipParts.open(zip, main, xml);
-        if (dp == null) throw new IOException("No document part");
+        ZipParts.Part part = ZipParts.open(zip, main, xml);
+        if (part == null) throw new IOException("No document part");
         try {
-            XmlPullParser p = dp.parser;
+            XmlPullParser p = part.parser;
             int e;
             while ((e = p.next()) != XmlPullParser.END_DOCUMENT) {
                 if (e == XmlPullParser.START_TAG && "body".equals(p.getName())) {
-                    parseBlocks(p, blocks);
-                    break;
+                    bodyDepth = p.getDepth();
+                    if (XmlUtil.nextChild(p, bodyDepth)) body = part;
+                    return;
                 }
             }
         } finally {
-            dp.close();
+            if (body == null) part.close();
+        }
+    }
+
+    @Override
+    public boolean hasMore() {
+        return body != null;
+    }
+
+    @Override
+    public void close() {
+        if (body != null) body.close();
+        body = null;
+    }
+
+    /** Pause only between complete body elements, preserving numbering and field state. */
+    @Override
+    public Document next(int count) throws IOException, XmlPullParserException {
+        if (count <= 0) throw new IllegalArgumentException("Expected a positive block count");
+        List<Block> blocks = new ArrayList<>();
+        while (body != null && blocks.size() < count) {
+            XmlPullParser p = body.parser;
+            parseBlock(p, blocks);
+            if (!XmlUtil.nextChild(p, bodyDepth)) close();
         }
         Document doc = new Document(blocks, defaultHalfPoints, lastSection != null ? lastSection : new Section(),
                 defaultTab);
@@ -1021,29 +1055,31 @@ public final class DocxParser {
     /** Parses block-level children (paragraphs, tables) of the current element. */
     private void parseBlocks(XmlPullParser p, List<Block> out) throws XmlPullParserException, IOException {
         int d = p.getDepth();
-        while (XmlUtil.nextChild(p, d)) {
-            switch (p.getName()) {
-                case "p":
-                    parseParagraph(p, out);
-                    break;
-                case "tbl":
-                    out.add(parseTable(p));
-                    break;
-                case "sectPr":
-                    // Only the body has one: the properties of the last section.
-                    lastSection = parseSection(p);
-                    break;
-                case "Fallback":
-                case "del":
-                case "moveFrom":
-                case "sdtPr":
-                case "sdtEndPr":
-                    XmlUtil.skip(p);
-                    break;
-                default:
-                    // Containers such as sdt, sdtContent, customXml, ins, AlternateContent.
-                    parseBlocks(p, out);
-            }
+        while (XmlUtil.nextChild(p, d)) parseBlock(p, out);
+    }
+
+    private void parseBlock(XmlPullParser p, List<Block> out) throws XmlPullParserException, IOException {
+        switch (p.getName()) {
+            case "p":
+                parseParagraph(p, out);
+                break;
+            case "tbl":
+                out.add(parseTable(p));
+                break;
+            case "sectPr":
+                // Only the body has one: the properties of the last section.
+                lastSection = parseSection(p);
+                break;
+            case "Fallback":
+            case "del":
+            case "moveFrom":
+            case "sdtPr":
+            case "sdtEndPr":
+                XmlUtil.skip(p);
+                break;
+            default:
+                // Containers such as sdt, sdtContent, customXml, ins, AlternateContent.
+                parseBlocks(p, out);
         }
     }
 

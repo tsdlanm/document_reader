@@ -46,4 +46,5 @@
     <string name="link_open">Buka link?</string>
     <string name="link_open_button">Buka</string>
     <string name="link_no_app">Tidak ada aplikasi untuk membuka link ini</string>
+    <string name="partial_document">Hanya sebagian dokumen yang berhasil dimuat</string>
 </resources>

@@ -61,8 +61,8 @@ public final class ZipParts {
             throws IOException, XmlPullParserException {
         ZipEntry e = entry(zip, path);
         if (e == null) return null;
-        if (e.getSize() > DocumentLimits.MAX_PART) throw new DocumentLimits.TooLarge();
-        InputStream in = xml.limitXml(new Limited(zip.getInputStream(e), DocumentLimits.MAX_PART));
+        long partLimit = DocumentLimits.partLimit(Runtime.getRuntime().maxMemory());
+        InputStream in = xml.limitXml(new Limited(zip.getInputStream(e), partLimit));
         try {
             XmlPullParser p = xml.newParser();
             p.setInput(in, null);
@@ -140,7 +140,8 @@ public final class ZipParts {
     /** All parsers for a single load share the same uncompressed byte allowance. */
     public static final class Load implements XmlFactory {
         private final XmlFactory factory;
-        private final Budget budget = new Budget(256L * 1024 * 1024);
+        private final Budget budget = new Budget(
+                2 * DocumentLimits.partLimit(Runtime.getRuntime().maxMemory()));
 
         public Load(XmlFactory factory) {
             this.factory = factory;
@@ -159,6 +160,16 @@ public final class ZipParts {
 
     static final class Budget {
         long left;
+        long untilCheck;
+
+        void consume(long bytes) throws IOException {
+            left -= bytes;
+            untilCheck -= bytes;
+            if (untilCheck <= 0) {
+                DocumentLimits.checkHeap();
+                untilCheck = 256 * 1024;
+            }
+        }
 
         Budget(long bytes) {
             left = bytes;
@@ -182,7 +193,7 @@ public final class ZipParts {
         public long skip(long count) throws IOException {
             if (count <= 0) return 0;
             long skipped = super.skip(Math.min(count, budget.left));
-            budget.left -= skipped;
+            budget.consume(skipped);
             return skipped;
         }
 
@@ -193,7 +204,7 @@ public final class ZipParts {
                 throw new DocumentLimits.TooLarge();
             }
             int b = super.read();
-            if (b >= 0) budget.left--;
+            if (b >= 0) budget.consume(1);
             return b;
         }
 
@@ -202,7 +213,7 @@ public final class ZipParts {
             if (len == 0) return 0;
             if (budget.left == 0) return read();
             int n = super.read(b, off, (int) Math.min(len, budget.left));
-            if (n > 0) budget.left -= n;
+            if (n > 0) budget.consume(n);
             return n;
         }
     }

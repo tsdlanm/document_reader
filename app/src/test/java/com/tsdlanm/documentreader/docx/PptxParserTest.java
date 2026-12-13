@@ -38,6 +38,17 @@ public class PptxParserTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     private DocModel.Document parse() throws Exception {
+        return parse(false);
+    }
+
+    @Test
+    public void resumeSkipsHiddenSlideAndKeepsSectionBreak() throws Exception {
+        DocModel.Document doc = parse(true);
+        assertEquals(2, slides(doc).size());
+        assertTrue(!slides(doc).get(1).isEmpty());
+    }
+
+    private DocModel.Document parse(boolean inParts) throws Exception {
         File f = tmp.newFile("t.pptx");
         try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(f))) {
             put(z, "ppt/presentation.xml", "<p:presentation " + NS + ">"
@@ -105,7 +116,15 @@ public class PptxParserTest {
         }
         try (ZipFile zip = new ZipFile(f)) {
             assertTrue(PptxParser.isPptx(zip));
-            return PptxParser.parse(zip, TestFiles.XML, "Grafik");
+            if (!inParts) return PptxParser.parse(zip, TestFiles.XML, "Grafik");
+            try (PptxParser reader = PptxParser.open(zip, TestFiles.XML, "Grafik")) {
+                DocModel.Document first = reader.next(1);
+                assertEquals(1, slides(first).size());
+                assertTrue(reader.hasMore());
+                first.append(reader.next(1), true);
+                assertTrue(!reader.hasMore());
+                return first;
+            }
         }
     }
 

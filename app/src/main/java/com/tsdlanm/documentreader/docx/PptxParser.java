@@ -33,7 +33,7 @@ import java.util.zip.ZipFile;
  * layout view shows, zooms and selects slides like pages. Placeholders inherit their position and
  * text style from the slide layout and master, as in PowerPoint.
  */
-public final class PptxParser {
+public final class PptxParser implements DocModel.Reader {
     /** Twips per EMU divisor: 1 twip = 635 EMU. */
     private static final int EMU_PER_TWIP = 635;
     private static final int DEFAULT_SIZE = 1800;
@@ -58,7 +58,16 @@ public final class PptxParser {
     /** {@code chartLabel} is shown in place of charts and diagrams, which are not drawn. */
     public static Document parse(ZipFile zip, XmlFactory xml, String chartLabel)
             throws IOException, XmlPullParserException {
-        return new PptxParser(zip, xml, chartLabel).read();
+        try (PptxParser reader = open(zip, xml, chartLabel)) {
+            return reader.next(Integer.MAX_VALUE);
+        }
+    }
+
+    public static PptxParser open(ZipFile zip, XmlFactory xml, String chartLabel)
+            throws IOException, XmlPullParserException {
+        PptxParser reader = new PptxParser(zip, xml, chartLabel);
+        reader.readIndex();
+        return reader;
     }
 
     // ================================================================ model
@@ -226,11 +235,13 @@ public final class PptxParser {
 
     // ============================================================ document
 
-    private Document read() throws IOException, XmlPullParserException {
+    private final List<String> slides = new ArrayList<>();
+    private long slideW = 9144000, slideH = 6858000;
+    private int cursor;
+
+    private void readIndex() throws IOException, XmlPullParserException {
         presentationPart = ZipParts.mainPart(zip, xml, "ppt/presentation.xml");
         Map<String, ZipParts.Rel> rels = ZipParts.rels(zip, presentationPart, xml);
-        long slideW = 9144000, slideH = 6858000;
-        List<String> slides = new ArrayList<>();
         ZipParts.Part part = ZipParts.open(zip, presentationPart, xml);
         if (part == null) throw new IOException("No presentation part");
         try {
@@ -252,16 +263,34 @@ public final class PptxParser {
         } finally {
             part.close();
         }
+    }
 
+    @Override
+    public boolean hasMore() {
+        return cursor < slides.size();
+    }
+
+    @Override
+    public void close() {
+        cursor = slides.size();
+    }
+
+    @Override
+    public Document next(int count) throws IOException, XmlPullParserException {
+        if (count <= 0) throw new IllegalArgumentException("Expected a positive slide count");
         List<Block> blocks = new ArrayList<>();
         Section last = null;
-        for (String slide : slides) {
+        int visible = 0;
+        while (hasMore() && visible < count) {
+            String slide = slides.get(cursor++);
             Section sec = new Section();
             sec.pageWidth = (int) (slideW / EMU_PER_TWIP);
             sec.pageHeight = (int) (slideH / EMU_PER_TWIP);
             sec.marginTop = sec.marginBottom = sec.marginLeft = sec.marginRight = 0;
             List<Block> content = new ArrayList<>();
             if (!readSlide(slide, sec, content)) continue;
+            if (content.isEmpty()) content.add(new Paragraph());
+            visible++;
             if (last != null) blocks.add(new SectionBreak(last));
             blocks.addAll(content);
             last = sec;

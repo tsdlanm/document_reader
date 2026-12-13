@@ -2,7 +2,9 @@ package com.tsdlanm.documentreader;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.os.ParcelFileDescriptor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 
@@ -13,6 +15,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.ZipFile;
 
 /** Access to the document behind a content:// or file:// URI. */
 final class FileSource {
@@ -58,22 +62,43 @@ final class FileSource {
         }
     }
 
-    /** Local file for the URI: the file itself for file://, otherwise a copy in the cache. */
-    static File localFile(Context ctx, Uri uri) throws IOException {
-        if ("file".equals(uri.getScheme()) && uri.getPath() != null) {
-            File f = new File(uri.getPath());
-            if (f.canRead()) return f;
+    static File readableFile(Uri uri) {
+        if (!"file".equals(uri.getScheme()) || uri.getPath() == null) return null;
+        File file = new File(uri.getPath());
+        return file.isFile() && file.canRead() ? file : null;
+    }
+
+    static AssetFileDescriptor openAsset(Context ctx, Uri uri) throws IOException {
+        AssetFileDescriptor asset = ctx.getContentResolver().openAssetFileDescriptor(uri, "r");
+        if (asset == null) throw new IOException("Cannot open document");
+        return asset;
+    }
+
+    /** ZipFile opens its own handle. Only try a whole file, never a pipe or a subrange. */
+    static ZipFile tryDirectZip(AssetFileDescriptor asset) {
+        ParcelFileDescriptor descriptor = asset.getParcelFileDescriptor();
+        long size = descriptor.getStatSize();
+        if (size < 0 || asset.getStartOffset() != 0 || asset.getLength() != size) return null;
+        try {
+            // Some Android versions/providers disallow reopening a descriptor as a path.
+            return new ZipFile("/proc/self/fd/" + descriptor.getFd());
+        } catch (IOException | SecurityException ignored) {
+            return null;
         }
+    }
+
+    static File copyToCache(Context ctx, AssetFileDescriptor asset, AtomicBoolean cancelled)
+            throws IOException {
         File dir = new File(ctx.getCacheDir(), "open");
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No cache dir");
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("No cache dir");
         clearStaleCopies(dir);
+        long length = asset.getLength();
         File out = File.createTempFile("doc_", ".tmp", dir);
         boolean complete = false;
         try {
-            try (InputStream in = ctx.getContentResolver().openInputStream(uri);
+            try (InputStream in = asset.createInputStream();
                  OutputStream os = new FileOutputStream(out)) {
-                if (in == null) throw new IOException("Cannot open");
-                DocumentLimits.copy(in, os, dir);
+                new DocumentLimits.Storage(dir).copy(in, os, length, cancelled);
             }
             complete = true;
             return out;
@@ -81,11 +106,6 @@ final class FileSource {
             //noinspection ResultOfMethodCallIgnored
             if (!complete) out.delete();
         }
-    }
-
-    static boolean isCacheCopy(Context ctx, File f) {
-        File dir = new File(ctx.getCacheDir(), "open");
-        return dir.equals(f.getParentFile());
     }
 
     /** Removes copies left behind by earlier sessions (e.g. after a crash). */

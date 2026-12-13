@@ -118,7 +118,7 @@ public final class PdfAnnotations {
                 try {
                     write(in, f, pages, edits, contents, out);
                     r.flattened = out;
-                } catch (DocumentLimits.LowSpace | DocumentLimits.TooLarge e) {
+                } catch (DocumentLimits.LowSpace e) {
                     // Keep links usable even if the optional annotated copy does not fit.
                     //noinspection ResultOfMethodCallIgnored
                     out.delete();
@@ -353,10 +353,11 @@ public final class PdfAnnotations {
             long size = in.size();
             File directory = out.getAbsoluteFile().getParentFile();
             if (directory == null) throw new IOException("Missing output directory");
-            DocumentLimits.checkSpace(directory, 0, size);
+            DocumentLimits.Storage space = new DocumentLimits.Storage(directory);
+            space.require(size);
             for (long done = 0; done < size; ) {
                 long chunk = Math.min(1024 * 1024, size - done);
-                DocumentLimits.checkSpace(directory, done, chunk);
+                space.require(chunk);
                 long n = in.transferTo(done, chunk, oc);
                 if (n <= 0) throw new IOException("Copy failed");
                 done += n;
@@ -446,7 +447,7 @@ public final class PdfAnnotations {
                 ascii(b, "\n");
             }
             ascii(b, "startxref\n" + xrefAt + "\n%%EOF\n");
-            DocumentLimits.checkSpace(directory, size, b.size());
+            space.require(b.size());
             b.writeTo(os);
         } finally {
             os.close();

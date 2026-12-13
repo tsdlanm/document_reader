@@ -46,4 +46,5 @@
     <string name="link_open">Open link?</string>
     <string name="link_open_button">Open</string>
     <string name="link_no_app">No app can open this link</string>
+    <string name="partial_document">Only part of the document could be loaded</string>
 </resources>

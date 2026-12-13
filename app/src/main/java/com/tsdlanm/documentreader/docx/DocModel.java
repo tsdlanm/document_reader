@@ -1,5 +1,8 @@
 package com.tsdlanm.documentreader.docx;
 
+import org.xmlpull.v1.XmlPullParserException;
+
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -423,12 +426,28 @@ public final class DocModel {
         }
     }
 
+    /** A single reader is advanced on one worker at a time. The caller owns the ZIP. */
+    public interface Reader extends AutoCloseable {
+        Document next(int count) throws IOException, XmlPullParserException;
+        boolean hasMore();
+        @Override
+        void close();
+    }
+
     public static final class Document {
         public final List<Block> blocks;
         /** Default body font size in half points. */
         public final int defaultHalfPoints;
         /** Section of the blocks after the last section break. */
-        public final Section lastSection;
+        public Section lastSection;
+
+        /** Append parsed content on the viewer thread. Slides have independent sections. */
+        public void append(Document more, boolean slides) {
+            if (slides) blocks.add(new SectionBreak(lastSection));
+            blocks.addAll(more.blocks);
+            lastSection = more.lastSection;
+        }
+
         /** Distance between default tab stops, in twips. */
         public final int defaultTab;
         /** Even pages use the sections' even headers and footers. */

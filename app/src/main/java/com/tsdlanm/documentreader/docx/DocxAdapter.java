@@ -65,7 +65,22 @@ public final class DocxAdapter extends BaseAdapter {
         this.context = context;
         // Page and section breaks mean nothing in this flowing view.
         this.blocks = new ArrayList<>();
-        for (Block b : doc.blocks) {
+        append(doc.blocks);
+        this.defaultPoints = Math.max(1, doc.defaultHalfPoints / 2f);
+        this.zip = zip;
+        this.density = context.getResources().getDisplayMetrics().density;
+        this.contentWidth = contentWidthPx;
+        int maxKb = MemoryBudget.kb(context, 24 * 1024, 8, 0, 4);
+        images = new LruCache<String, Bitmap>(maxKb) {
+            @Override
+            protected int sizeOf(String key, Bitmap value) {
+                return Math.max(1, value.getByteCount() / 1024);
+            }
+        };
+    }
+
+    public void append(List<Block> added) {
+        for (Block b : added) {
             if (b instanceof Image) {
                 // Pictures sharing a line follow each other here.
                 // A spacer (no picture) holds room for shapes in the page view only.
@@ -77,17 +92,7 @@ public final class DocxAdapter extends BaseAdapter {
             // Text boxes simply follow in reading order.
             else if (b instanceof DocModel.TextBox) blocks.addAll(((DocModel.TextBox) b).blocks);
         }
-        this.defaultPoints = Math.max(1, doc.defaultHalfPoints / 2f);
-        this.zip = zip;
-        this.density = context.getResources().getDisplayMetrics().density;
-        this.contentWidth = contentWidthPx;
-        int maxKb = (int) (Runtime.getRuntime().maxMemory() / 1024 / 8);
-        images = new LruCache<String, Bitmap>(maxKb) {
-            @Override
-            protected int sizeOf(String key, Bitmap value) {
-                return Math.max(1, value.getByteCount() / 1024);
-            }
-        };
+        notifyDataSetChanged();
     }
 
     public void setTextScale(float scale) {
