@@ -133,15 +133,15 @@ public class XlsxFormattingTest {
         assertEquals(1, s.filterRange[3]);
         assertTrue(s.filters.get(0).contains("1"));
         // Row 5 was hidden by the saved filter; its height is kept for showing it again.
-        assertEquals(0f, s.rowHeights[4], 0.001f);
+        assertEquals(0f, s.rowHeights.height(4), 0.001f);
         assertEquals(java.util.Arrays.asList("1", "7"), s.filterValues(0));
         s.filters.remove(0);
         s.applyFilter();
-        assertEquals(20f, s.rowHeights[4], 0.001f);
+        assertEquals(20f, s.rowHeights.height(4), 0.001f);
         s.filters.put(0, new java.util.HashSet<>(java.util.Collections.singleton("7")));
         s.applyFilter();
-        assertEquals(0f, s.rowHeights[3], 0.001f);
-        assertEquals(20f, s.rowHeights[4], 0.001f);
+        assertEquals(0f, s.rowHeights.height(3), 0.001f);
+        assertEquals(20f, s.rowHeights.height(4), 0.001f);
     }
 
     @Test

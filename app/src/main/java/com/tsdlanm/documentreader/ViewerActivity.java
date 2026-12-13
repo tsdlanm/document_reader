@@ -486,10 +486,12 @@ public final class ViewerActivity extends Activity {
                     if (pfd == null) throw new IOException("Cannot open");
                     in = new FileInputStream(pfd.getFileDescriptor());
                 }
-                res = PdfAnnotations.read(in.getChannel(), pageCount, null, cancelled);
-                if (res != null && res.update != null && !cancelled.get()) {
+                res = PdfAnnotations.forViewer(in.getChannel(), pageCount,
+                        () -> FileSource.annotationCopy(app), cancelled);
+                if (res != null) out = res.flattened;
+                if (res != null && (res.update != null || out != null) && !cancelled.get()) {
                     // Avoid a full file copy for small updates. The proxy owns a duplicate descriptor.
-                    if (Build.VERSION.SDK_INT >= 26 && res.update.size() <= 2 * 1024 * 1024) {
+                    if (Build.VERSION.SDK_INT >= 26 && res.update != null) {
                         try {
                             flat = PdfOverlay.open(app, in, res.update);
                             if (flat.pageCount != pageCount) {
@@ -501,8 +503,10 @@ public final class ViewerActivity extends Activity {
                         }
                     }
                     if (flat == null && !cancelled.get()) {
-                        out = FileSource.annotationCopy(app);
-                        PdfAnnotations.writeCopy(in.getChannel(), res.update, out, cancelled);
+                        if (out == null) {
+                            out = FileSource.annotationCopy(app);
+                            PdfAnnotations.writeCopy(in.getChannel(), res.update, out, cancelled);
+                        }
                         ParcelFileDescriptor copy = ParcelFileDescriptor.open(out, ParcelFileDescriptor.MODE_READ_ONLY);
                         try {
                             flat = PdfEngine.open(copy);

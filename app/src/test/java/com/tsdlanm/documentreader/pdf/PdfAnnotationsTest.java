@@ -72,6 +72,37 @@ public class PdfAnnotationsTest {
     }
 
     @Test
+    public void spillsOnlyWhenCrossingTheBudgetAndRemovesCancelledCopies() throws Exception {
+        File original = sample();
+        File copy = new File(tmp.getRoot(), "spill.pdf");
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        try (FileInputStream input = new FileInputStream(original)) {
+            PdfAnnotations.Result small = PdfAnnotations.forViewer(input.getChannel(), 2, () -> {
+                throw new AssertionError("Unexpected disk copy");
+            }, stop);
+            assertNotNull(small.update);
+            int size = small.update.size();
+            PdfAnnotations.Result exact = PdfAnnotations.readBounded(input.getChannel(), 2, () -> copy, stop, size);
+            assertNotNull(exact.update);
+            assertFalse(copy.exists());
+            PdfAnnotations.Result spill = PdfAnnotations.readBounded(input.getChannel(), 2, () -> copy, stop, 48);
+            assertNull(spill.update);
+            assertEquals(copy, spill.flattened);
+            byte[] expected = new byte[(int) original.length() + size];
+            assertEquals(expected.length, small.update.read(input.getChannel(), original.length(), 0,
+                    expected.length, expected));
+            org.junit.Assert.assertArrayEquals(expected, java.nio.file.Files.readAllBytes(copy.toPath()));
+            assertTrue(copy.delete());
+            assertNull(PdfAnnotations.readBounded(input.getChannel(), 2, () -> {
+                assertTrue(copy.createNewFile());
+                stop.set(true);
+                return copy;
+            }, stop, 48));
+            assertFalse(copy.exists());
+        }
+    }
+
+    @Test
     public void virtualUpdateMatchesAnnotatedFileEvenAcrossBoundary() throws Exception {
         File original = sample();
         File copy = tmp.newFile("comparison.pdf");

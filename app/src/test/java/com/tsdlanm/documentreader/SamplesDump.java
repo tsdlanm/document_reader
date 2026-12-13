@@ -214,7 +214,7 @@ public class SamplesDump {
                     line.append(" | ").append(SheetData.columnName(c)).append(r + 1).append(s.isNumber(r, c) ? "#" : "")
                             .append('=').append(t.length() > 40 ? t.substring(0, 40) + "…" : t);
                 }
-                if (line.length() > 0) sb.append(String.format(Locale.ROOT, "  r%d h=%.1f%s%n", r + 1, s.rowHeights[r], line));
+                if (line.length() > 0) sb.append(String.format(Locale.ROOT, "  r%d h=%.1f%s%n", r + 1, s.rowHeights.height(r), line));
             }
         }
     }

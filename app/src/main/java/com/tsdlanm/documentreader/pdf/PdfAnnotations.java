@@ -82,6 +82,15 @@ public final class PdfAnnotations {
     }
 
     public static Result read(FileChannel in, int pageCount, File out, AtomicBoolean cancelled) {
+        return readBounded(in, pageCount, out == null ? null : () -> out, cancelled,
+                out == null ? 2 * 1024 * 1024 : 0);
+    }
+
+    public static Result forViewer(FileChannel in, int pageCount, CopyTarget target, AtomicBoolean cancelled) {
+        return readBounded(in, pageCount, target, cancelled, 2 * 1024 * 1024);
+    }
+
+    static Result readBounded(FileChannel in, int pageCount, CopyTarget target, AtomicBoolean cancelled, int limit) {
         try {
             PdfFile f = new PdfFile(in);
             if (f.trailer.containsKey("Encrypt")) return null;
@@ -97,49 +106,14 @@ public final class PdfAnnotations {
             Result r = new Result();
             r.changed = new boolean[pageCount];
             r.links = new Link[pageCount][];
-            Map<Integer, Map<String, Object>> edits = new LinkedHashMap<>();
-            Map<Integer, String> contents = new HashMap<>();
-            for (int i = 0; i < pageCount; i++) {
-                if (cancelled.get()) return null;
-                Page p = pages.get(i);
-                if (p.dict == null) continue;
-                List<Object> annots = f.array(p.dict.get("Annots"));
-                if (annots == null) continue;
-                StringBuilder draw = new StringBuilder();
-                Map<String, Object> xobjects = new LinkedHashMap<>();
-                List<Link> links = new ArrayList<>();
-                for (Object a : annots) {
-                    try {
-                        annotation(f, root, p, f.dict(a), pageIndex, draw, xobjects, links);
-                    } catch (IOException | RuntimeException e) {
-                        // Skip one broken annotation, keep the others.
-                    }
-                }
-                if (!links.isEmpty()) r.links[i] = links.toArray(new Link[0]);
-                if (xobjects.isEmpty() || p.ref == null) continue;
-                edits.put(i, rewritePage(f, p, xobjects));
-                contents.put(i, draw.toString());
-                r.changed[i] = true;
-            }
-            if (!edits.isEmpty()) {
-                try {
-                    Update update = buildUpdate(in.size(), f, pages, edits, contents, cancelled);
-                    if (out == null) {
-                        r.update = update;
-                    } else {
-                        writeCopy(in, update, out, cancelled);
-                        r.flattened = out;
-                    }
-                } catch (DocumentLimits.LowSpace e) {
-                    // Keep links usable even if the optional annotated copy does not fit.
-                    //noinspection ResultOfMethodCallIgnored
-                    if (out != null) out.delete();
-                }
+            try (Sink sink = new Sink(in, target, cancelled, limit)) {
+                emit(f, root, pages, pageIndex, r, sink, in.size(), cancelled);
+                if (sink.size() > 0) sink.finish(r);
+            } catch (DocumentLimits.LowSpace e) {
+                // Keep links collected before the optional copy ran out of space.
             }
             return r;
         } catch (IOException | RuntimeException | OutOfMemoryError e) {
-            //noinspection ResultOfMethodCallIgnored
-            if (out != null) out.delete();
             return null;
         }
     }
@@ -381,26 +355,135 @@ public final class PdfAnnotations {
         }
     }
 
-    private static Update buildUpdate(long size, PdfFile f, List<Page> pages, Map<Integer, Map<String, Object>> edits,
-                                      Map<Integer, String> contents, AtomicBoolean cancelled) throws IOException {
-        Update b = new Update();
-        ascii(b, "\n");
-        int next = f.size;
-        // Object number -> {offset, generation}.
-        TreeMap<Integer, long[]> xref = new TreeMap<>();
+    public interface CopyTarget {
+        File create() throws IOException;
+    }
 
-        // The page's own content runs inside q ... Q, so whatever state it leaves behind
-        // does not move the annotations.
-        int open = next++;
-        xref.put(open, new long[]{size + b.size(), 0});
-        stream(b, open, "q\n");
-        for (Map.Entry<Integer, Map<String, Object>> e : edits.entrySet()) {
+    /** Keeps a small incremental update for the proxy. On crossing the budget, copy
+     * the original and the existing prefix once and append subsequent bytes directly. */
+    private static final class Sink implements java.io.Closeable {
+        private final FileChannel in;
+        private final CopyTarget target;
+        private final AtomicBoolean cancelled;
+        private final int limit;
+        private Update memory = new Update();
+        private File file;
+        private java.io.BufferedOutputStream disk;
+        private DocumentLimits.Storage space;
+        private long count;
+        private int untilCheck;
+        private boolean committed;
+
+        Sink(FileChannel in, CopyTarget target, AtomicBoolean cancelled, int limit) {
+            this.in = in;
+            this.target = target;
+            this.cancelled = cancelled;
+            this.limit = limit;
+        }
+
+        long size() {
+            return count;
+        }
+
+        void write(byte[] data, int offset, int length) throws IOException {
             if (cancelled.get()) throw new java.io.InterruptedIOException();
-            Page p = pages.get(e.getKey());
-            Map<String, Object> page = e.getValue();
-            int drawn = next++;
-            xref.put(drawn, new long[]{size + b.size(), 0});
-            stream(b, drawn, "Q\n" + contents.get(e.getKey()));
+            if (memory != null && count + length > limit) {
+                if (target == null) throw new DocumentLimits.TooLarge();
+                file = target.create();
+                if (cancelled.get()) throw new java.io.InterruptedIOException();
+                space = storage(file);
+                writeCopy(in, memory, file, cancelled, space);
+                memory = null;
+                disk = new java.io.BufferedOutputStream(new FileOutputStream(file, true), 65536);
+            }
+            if (memory != null) {
+                memory.write(data, offset, length);
+            } else {
+                if (length > untilCheck) {
+                    disk.flush();
+                    untilCheck = Math.max(65536, length);
+                    space.require(untilCheck);
+                }
+                disk.write(data, offset, length);
+                untilCheck -= length;
+            }
+            count += length;
+        }
+
+        void finish(Result r) throws IOException {
+            if (disk != null) disk.close();
+            disk = null;
+            if (cancelled.get()) throw new java.io.InterruptedIOException();
+            r.update = memory;
+            r.flattened = file;
+            committed = true;
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                if (disk != null) disk.close();
+            } finally {
+                //noinspection ResultOfMethodCallIgnored
+                if (!committed && file != null) file.delete();
+            }
+        }
+    }
+
+    private static DocumentLimits.Storage storage(File file) throws IOException {
+        File directory = file.getAbsoluteFile().getParentFile();
+        if (directory == null) throw new IOException("Missing output directory");
+        return new DocumentLimits.Storage(directory);
+    }
+
+    /** Emit each changed page as it is visited. Only offsets, links and the current
+     * page's resources survive between pages, regardless of where the bytes go. */
+    private static void emit(PdfFile f, Map<String, Object> root, List<Page> pages,
+                             Map<Integer, Integer> pageIndex, Result r, Sink b,
+                             long size, AtomicBoolean cancelled) throws IOException {
+        int next = f.size;
+        int open = -1;
+        TreeMap<Integer, long[]> xref = new TreeMap<>();
+        for (int i = 0; i < pages.size(); i++) {
+            if (cancelled.get()) throw new java.io.InterruptedIOException();
+            DocumentLimits.checkHeap();
+            Page p = pages.get(i);
+            if (p.dict == null) continue;
+            List<Object> annots = f.array(p.dict.get("Annots"));
+            if (annots == null) continue;
+            StringBuilder draw = new StringBuilder();
+            Map<String, Object> xobjects = new LinkedHashMap<>();
+            List<Link> links = new ArrayList<>();
+            List<Object> chunks = new ArrayList<>();
+            for (Object a : annots) {
+                if (cancelled.get()) throw new java.io.InterruptedIOException();
+                try {
+                    annotation(f, root, p, f.dict(a), pageIndex, draw, xobjects, links);
+                } catch (IOException | RuntimeException e) {
+                    // Skip one broken annotation, keep the others.
+                }
+                if (p.ref == null) {
+                    draw.setLength(0);
+                    xobjects.clear();
+                    continue;
+                }
+                if (draw.length() == 0) continue;
+                if (open < 0) {
+                    ascii(b, "\n");
+                    open = next++;
+                    xref.put(open, new long[]{size + b.size(), 0});
+                    stream(b, open, "q\n");
+                }
+                if (draw.length() >= 32768) {
+                    writeDrawing(b, size, xref, next++, draw, chunks);
+                    DocumentLimits.checkHeap();
+                }
+            }
+            if (!links.isEmpty()) r.links[i] = links.toArray(new Link[0]);
+            if (xobjects.isEmpty() || p.ref == null) continue;
+            if (draw.length() > 0) writeDrawing(b, size, xref, next++, draw, chunks);
+            Map<String, Object> page = rewritePage(f, p, xobjects);
+            r.changed[i] = true;
 
             List<Object> list = new ArrayList<>();
             list.add(new PdfFile.Ref(open, 0));
@@ -408,7 +491,7 @@ public final class PdfAnnotations {
             Object resolved = f.resolve(old);
             if (resolved instanceof List) list.addAll((List<?>) resolved);
             else if (old instanceof PdfFile.Ref) list.add(old);
-            list.add(new PdfFile.Ref(drawn, 0));
+            list.addAll(chunks);
             page.put("Contents", list);
 
             xref.put(p.ref.num, new long[]{size + b.size(), p.ref.gen});
@@ -417,6 +500,7 @@ public final class PdfAnnotations {
             ascii(b, "\nendobj\n");
         }
 
+        if (open < 0) return;
         Map<String, Object> trailer = new LinkedHashMap<>();
         for (String k : new String[]{"Root", "Info", "ID"}) {
             if (f.trailer.containsKey(k)) trailer.put(k, f.trailer.get(k));
@@ -427,18 +511,11 @@ public final class PdfAnnotations {
             // The file uses cross-reference streams: its update must too.
             int self = next++;
             xref.put(self, new long[]{xrefAt, 0});
-            ByteArrayOutputStream rows = new ByteArrayOutputStream();
+            List<int[]> ranges = runs(xref);
             List<Object> index = new ArrayList<>();
-            for (int[] run : runs(xref)) {
+            for (int[] run : ranges) {
                 index.add((long) run[0]);
                 index.add((long) run[1]);
-                for (int k = 0; k < run[1]; k++) {
-                    long[] v = xref.get(run[0] + k);
-                    rows.write(1);
-                    for (int s = 32; s >= 0; s -= 8) rows.write((int) (v[0] >>> s));
-                    rows.write((int) (v[1] >>> 8));
-                    rows.write((int) v[1]);
-                }
             }
             trailer.put("Type", "XRef");
             trailer.put("Size", (long) next);
@@ -448,11 +525,18 @@ public final class PdfAnnotations {
             w.add(5L);
             w.add(2L);
             trailer.put("W", w);
-            trailer.put("Length", (long) rows.size());
+            trailer.put("Length", 8L * xref.size());
             ascii(b, self + " 0 obj\n");
             value(b, trailer);
             ascii(b, "\nstream\n");
-            rows.writeTo(b);
+            byte[] entry = new byte[8];
+            entry[0] = 1;
+            for (long[] v : xref.values()) {
+                for (int j = 0; j < 5; j++) entry[j + 1] = (byte) (v[0] >>> (32 - j * 8));
+                entry[6] = (byte) (v[1] >>> 8);
+                entry[7] = (byte) v[1];
+                b.write(entry, 0, entry.length);
+            }
             ascii(b, "\nendstream\nendobj\n");
         } else {
             ascii(b, "xref\n");
@@ -469,16 +553,25 @@ public final class PdfAnnotations {
             ascii(b, "\n");
         }
         ascii(b, "startxref\n" + xrefAt + "\n%%EOF\n");
-        return b;
+    }
+
+    private static void writeDrawing(Sink b, long size, TreeMap<Integer, long[]> xref, int number,
+                                     StringBuilder draw, List<Object> chunks) throws IOException {
+        xref.put(number, new long[]{size + b.size(), 0});
+        stream(b, number, (chunks.isEmpty() ? "Q\n" : "") + draw);
+        chunks.add(new PdfFile.Ref(number, 0));
+        draw.setLength(0);
     }
 
     public static void writeCopy(FileChannel in, Update update, File out, AtomicBoolean cancelled) throws IOException {
+        writeCopy(in, update, out, cancelled, storage(out));
+    }
+
+    private static void writeCopy(FileChannel in, Update update, File out, AtomicBoolean cancelled,
+                                  DocumentLimits.Storage space) throws IOException {
         try (FileOutputStream os = new FileOutputStream(out)) {
             FileChannel oc = os.getChannel();
             long size = in.size();
-            File directory = out.getAbsoluteFile().getParentFile();
-            if (directory == null) throw new IOException("Missing output directory");
-            DocumentLimits.Storage space = new DocumentLimits.Storage(directory);
             space.require(size + update.size());
             for (long done = 0; done < size; ) {
                 if (cancelled.get()) throw new java.io.InterruptedIOException();
@@ -504,19 +597,19 @@ public final class PdfAnnotations {
         return runs;
     }
 
-    private static void stream(ByteArrayOutputStream b, int num, String content) {
+    private static void stream(Sink b, int num, String content) throws IOException {
         byte[] data = content.getBytes(StandardCharsets.ISO_8859_1);
         ascii(b, num + " 0 obj\n<< /Length " + data.length + " >>\nstream\n");
         b.write(data, 0, data.length);
         ascii(b, "\nendstream\nendobj\n");
     }
 
-    private static void ascii(ByteArrayOutputStream b, String s) {
+    private static void ascii(Sink b, String s) throws IOException {
         byte[] d = s.getBytes(StandardCharsets.ISO_8859_1);
         b.write(d, 0, d.length);
     }
 
-    private static void value(ByteArrayOutputStream b, Object o) throws IOException {
+    private static void value(Sink b, Object o) throws IOException {
         if (o == null) {
             ascii(b, "null");
         } else if (o instanceof Boolean || o instanceof Long || o instanceof Integer) {
@@ -532,7 +625,13 @@ public final class PdfAnnotations {
             ascii(b, sb.toString());
         } else if (o instanceof byte[]) {
             StringBuilder sb = new StringBuilder("<");
-            for (byte x : (byte[]) o) sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+            for (byte x : (byte[]) o) {
+                sb.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+                if (sb.length() >= 8192) {
+                    ascii(b, sb.toString());
+                    sb.setLength(0);
+                }
+            }
             ascii(b, sb.append('>').toString());
         } else if (o instanceof PdfFile.Ref) {
             ascii(b, ((PdfFile.Ref) o).num + " " + ((PdfFile.Ref) o).gen + " R");

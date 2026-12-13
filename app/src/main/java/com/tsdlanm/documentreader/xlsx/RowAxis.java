@@ -47,7 +47,7 @@ public final class RowAxis {
         return i < 0 ? -i - 1 : i;
     }
 
-    float height(int row) {
+    public float height(int row) {
         return row >= rows ? extraHeight : heights[run(row)] * scale;
     }
 
