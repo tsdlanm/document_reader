@@ -229,6 +229,7 @@ public final class DocPageView extends View {
             @Override
             public void onScaleEnd(ScaleGestureDetector d) {
                 scaling = false;
+                invalidate();
             }
         });
     }
@@ -502,7 +503,9 @@ public final class DocPageView extends View {
             for (int tx = tx0; tx <= tx1; tx++) {
                 Bitmap t = tiles.get(tileKey(index, tx, ty));
                 if (t != null) canvas.drawBitmap(t, left + tx * TILE, top + ty * TILE, null);
-                else requestTile(index, tx, ty, scale);
+                else if (!scaling && (zoomAnimator == null || !zoomAnimator.isRunning())) {
+                    requestTile(index, tx, ty, scale);
+                }
             }
         }
         canvas.restore();
@@ -572,6 +575,17 @@ public final class DocPageView extends View {
         });
     }
 
+    /** Do not let speculative renders evict a page the user is reading. */
+    private boolean roomForPrefetch(int kb) {
+        int remaining = pageBitmaps.maxSize() - kb;
+        for (int i = visibleFirst; i <= visibleLast; i++) {
+            Bitmap visible = pageBitmaps.get(i);
+            if (visible == null) return false;
+            remaining -= Math.max(1, visible.getByteCount() / 1024);
+        }
+        return remaining >= 0;
+    }
+
     /** Draws page {@code index} into a bitmap on the cache thread. */
     private void requestRender(final int index) {
         if (rendering.contains(index) || pageBitmaps.get(index) != null) return;
@@ -580,6 +594,7 @@ public final class DocPageView extends View {
         final float scale = Math.min(fit, (float) Math.sqrt(pageBitmaps.maxSize() * 256.0 / Math.max(1, pixels)));
         final int w = Math.max(1, Math.round(page.width * scale));
         final int h = Math.max(1, Math.round(page.height * scale));
+        if ((index < visibleFirst || index > visibleLast) && !roomForPrefetch(Math.max(1, w * h / 512))) return;
         final int generation = renderGeneration;
         final PageLayout l = layout;
         final int arrivals = imageArrivals;
@@ -633,9 +648,11 @@ public final class DocPageView extends View {
                     invalidate();
                     return;
                 }
+                boolean onScreen = index >= visibleFirst && index <= visibleLast;
+                if (!onScreen && !roomForPrefetch(Math.max(1, bmp.getByteCount() / 1024))) return;
                 pageBitmaps.put(index, bmp);
                 if (missingImage[0]) waitingForImages.add(index);
-                invalidate();
+                if (onScreen) invalidate();
             });
         });
     }

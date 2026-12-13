@@ -383,7 +383,7 @@ public final class ViewerActivity extends Activity {
         switch (r.type) {
             case PDF:
                 showPdf(r.pdf);
-                if (resumeIndex > 0) pdfView.post(() -> {
+                if (resumeIndex > 0) afterLayout(pdfView, () -> {
                     if (!destroyed) {
                         pdfView.goToPage(Math.min(resumeIndex, pdfView.getPageCount() - 1));
                         resumeIndex = 0;
@@ -402,6 +402,23 @@ public final class ViewerActivity extends Activity {
                 break;
         }
         invalidateOptionsMenu();
+    }
+
+    /** Scroll offsets depend on the measured viewport, which can still be empty after post(). */
+    private static void afterLayout(View view, Runnable action) {
+        if (view.getWidth() > 0 && view.getHeight() > 0) {
+            action.run();
+            return;
+        }
+        view.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                if (right <= left || bottom <= top) return;
+                v.removeOnLayoutChangeListener(this);
+                action.run();
+            }
+        });
     }
 
     private void rememberRecent() {
@@ -620,6 +637,7 @@ public final class ViewerActivity extends Activity {
             }
             docList.setSelection(Math.min(resumeIndex, Math.max(0, docAdapter.getCount() - 1)));
         } else if (docPages != null) {
+            if (docPages.getWidth() == 0 || docPages.getHeight() == 0) return;
             if (docPages.getPageCount() <= resumeIndex && !layoutDone) return;
             docPages.goToPage(Math.min(resumeIndex, docPages.getPageCount() - 1));
         } else return;
@@ -729,6 +747,7 @@ public final class ViewerActivity extends Activity {
         });
         root.addView(docPages, 0, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+        if (resumeIndex > 0) afterLayout(docPages, this::restoreDocumentPosition);
         if (!layoutStarted) {
             layoutStarted = true;
             // Waits briefly for the Office-compatible fonts, so the whole document uses one font.
@@ -749,6 +768,7 @@ public final class ViewerActivity extends Activity {
                     laidOut.addAll(batch);
                     if (docPages != null) docPages.addPages(batch);
                     else for (PageLayout.Page page : batch) page.releaseLayout();
+                    if (docPages != null) restoreDocumentPosition();
                     updatePageSubtitle();
                     invalidateOptionsMenu();
                 }));
@@ -908,7 +928,7 @@ public final class ViewerActivity extends Activity {
         } else {
             showSheet(r.sheetIndex, r.firstSheet);
             highlightTab();
-            sheetView.post(() -> {
+            afterLayout(sheetView, () -> {
                 if (!destroyed && currentSheet == r.sheetIndex) {
                     sheetView.restoreCell(r.position.row, r.position.column);
                 }
@@ -921,6 +941,7 @@ public final class ViewerActivity extends Activity {
         if (index == currentSheet && sheetData != null) return;
         sheetStop.set(true);
         filterStop.set(true);
+        searchInput.removeCallbacks(searchLater);
         final AtomicBoolean stop = new AtomicBoolean();
         sheetStop = stop;
         currentSheet = index;
@@ -1106,7 +1127,12 @@ public final class ViewerActivity extends Activity {
 
             @Override
             public void afterTextChanged(android.text.Editable s) {
-                // Waits for a pause in typing, so each key does not start a scan.
+                // Cancel immediately, then wait for a pause before scanning again.
+                searchCancel.set(true);
+                searched = "";
+                hits = new int[0];
+                searchCount.setText("");
+                sheetView.setMatches(null, -1);
                 searchInput.removeCallbacks(searchLater);
                 searchInput.postDelayed(searchLater, 300);
             }
@@ -1402,6 +1428,7 @@ public final class ViewerActivity extends Activity {
         cancelled.set(true);
         sheetStop.set(true);
         filterStop.set(true);
+        if (searchInput != null) searchInput.removeCallbacks(searchLater);
         searchCancel.set(true);
         if (pdfView != null) pdfView.release();
         if (docPages != null) docPages.release();

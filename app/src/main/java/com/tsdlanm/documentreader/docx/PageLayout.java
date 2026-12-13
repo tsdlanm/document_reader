@@ -131,17 +131,17 @@ public final class PageLayout {
         return new PageLayout(doc);
     }
 
-    /**
-     * Lays out the document on the calling (background) thread, handing over pages in batches as
-     * they are finished, so the first pages can be shown long before a long document is done.
-     * {@link #pages} must not be read by other threads until this returns.
-     */
     private volatile boolean cancelled;
 
     public void cancel() {
         cancelled = true;
     }
 
+    /**
+     * Lays out the document on the calling (background) thread, handing over pages in batches as
+     * they are finished, so the first pages can be shown long before a long document is done.
+     * {@link #pages} must not be read by other threads until this returns.
+     */
     public void layout(Progress progress) {
         new BodyFlow(this, progress).run();
     }

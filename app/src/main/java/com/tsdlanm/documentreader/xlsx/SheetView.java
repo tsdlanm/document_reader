@@ -496,9 +496,9 @@ public final class SheetView extends View {
             oldTiles = tiles;
             oldZoom = tileZoom;
             tiles = spare;
-        int active = oldTiles.maxSize();
-        oldTiles.resize(tiles.maxSize());
-        tiles.resize(active);
+            int active = oldTiles.maxSize();
+            oldTiles.resize(tiles.maxSize());
+            tiles.resize(active);
         }
         pendingTiles.clear();
         tileZoom = zoom;
