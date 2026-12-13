@@ -53,6 +53,7 @@ import com.tsdlanm.documentreader.util.MemoryBudget;
 import com.tsdlanm.documentreader.util.Tasks;
 import com.tsdlanm.documentreader.util.ZipParts;
 import com.tsdlanm.documentreader.xlsx.CellPanel;
+import com.tsdlanm.documentreader.xlsx.RowAxis;
 import com.tsdlanm.documentreader.xlsx.SheetData;
 import com.tsdlanm.documentreader.xlsx.SheetView;
 import com.tsdlanm.documentreader.xlsx.XlsxWorkbook;
@@ -1100,14 +1101,14 @@ public final class ViewerActivity extends Activity {
                     }
                     if (keep.size() != values.size()) next.put(col, keep);
                 }
-                float[] result = data.filteredHeights(next, stop);
+                RowAxis result = data.filteredHeights(next, stop);
                 Tasks.main(() -> {
                     if (destroyed || stop.get() || data != sheetData) return;
                     progress.setVisibility(View.GONE);
                     if (result == null) return;
                     data.filters.clear();
                     data.filters.putAll(next);
-                    System.arraycopy(result, 0, data.rowHeights, 0, result.length);
+                    data.rowHeights = result;
                     sheetView.rowsChanged();
                     cellPanel.hide();
                     if (searchBar.getVisibility() == View.VISIBLE) runSearch();

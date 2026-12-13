@@ -72,7 +72,8 @@ public final class SheetView extends View {
      * Prefix sums of column widths / row heights at zoom 1, in px; length count + 1. Tiles drawn
      * in the background read them, so they are replaced, never changed in place.
      */
-    private float[] colX = new float[1], rowY = new float[1];
+    private float[] colX = new float[1];
+    private RowAxis rowY = new RowAxis.Builder().build();
     private float headerW, headerH;
     private float baseTextPx;
     private float zoom = 1f, sx, sy;
@@ -226,9 +227,10 @@ public final class SheetView extends View {
         float px = SIZE_FACTOR * density;
         // Like Excel, the grid goes on past the data: empty columns and rows fill the screen even
         // fully zoomed out, plus a few more to scroll into.
-        float[] dataX = new float[cols + 1], dataY = new float[rows + 1];
+        float[] dataX = new float[cols + 1];
         for (int c = 0; c < cols; c++) dataX[c + 1] = dataX[c] + d.colWidths[c] * px;
-        for (int r = 0; r < rows; r++) dataY[r + 1] = dataY[r] + d.rowHeights[r] * 1.333f * px;
+        RowAxis points = d == null ? new RowAxis.Builder().build() : d.rowHeights;
+        float rowScale = 1.333f * px;
         int extraCols = 0, extraRows = 0;
         float colW = 0, rowH = 0;
         if (d != null && !d.isEmpty()) {
@@ -237,12 +239,11 @@ public final class SheetView extends View {
             float screenW = getResources().getDisplayMetrics().widthPixels / MIN_ZOOM;
             float screenH = getResources().getDisplayMetrics().heightPixels / MIN_ZOOM;
             extraCols = Math.max(3, (int) Math.ceil((screenW - dataX[cols]) / colW));
-            extraRows = Math.max(10, (int) Math.ceil((screenH - dataY[rows]) / rowH));
+            extraRows = Math.max(10, (int) Math.ceil((screenH - points.at(rows) * rowScale) / rowH));
         }
         colX = java.util.Arrays.copyOf(dataX, cols + extraCols + 1);
-        rowY = java.util.Arrays.copyOf(dataY, rows + extraRows + 1);
+        rowY = points.pixels(rowScale, extraRows, rowH);
         for (int c = cols; c < cols + extraCols; c++) colX[c + 1] = colX[c] + colW;
-        for (int r = rows; r < rows + extraRows; r++) rowY[r + 1] = rowY[r] + rowH;
 
         headerText.setTextSize(11 * density);
         String widest = String.valueOf(Math.max(1, rowY.length - 1));
@@ -258,7 +259,7 @@ public final class SheetView extends View {
     }
 
     private float maxY() {
-        return Math.max(0, rowY[rowY.length - 1] * zoom - (getHeight() - topInset - headerH * zoom));
+        return Math.max(0, rowY.at(rowY.length - 1) * zoom - (getHeight() - topInset - headerH * zoom));
     }
 
     private void clamp() {
@@ -278,7 +279,7 @@ public final class SheetView extends View {
     }
 
     private float cellTop(int r) {
-        return headerH * zoom + rowY[r] * zoom - curSy;
+        return headerH * zoom + rowY.at(r) * zoom - curSy;
     }
 
     /** Uses the scroll of the pane that holds this cell. */
@@ -293,7 +294,7 @@ public final class SheetView extends View {
     }
 
     private float frozenBottom() {
-        return headerH * zoom + rowY[frozenRows] * zoom;
+        return headerH * zoom + rowY.at(frozenRows) * zoom;
     }
 
     private void zoomAround(float z, float fx, float fy) {
@@ -315,9 +316,9 @@ public final class SheetView extends View {
         if (vx < 0 || vy < 0) return;
         // Inside a frozen pane the sheet does not scroll.
         float cx = vx < colX[frozenCols] * zoom ? vx / zoom : (vx + sx) / zoom;
-        float cy = vy < rowY[frozenRows] * zoom ? vy / zoom : (vy + sy) / zoom;
-        if (cx >= colX[colX.length - 1] || cy >= rowY[rowY.length - 1]) return;
-        int c = find(colX, cx), r = find(rowY, cy);
+        float cy = vy < rowY.at(frozenRows) * zoom ? vy / zoom : (vy + sy) / zoom;
+        if (cx >= colX[colX.length - 1] || cy >= rowY.at(rowY.length - 1)) return;
+        int c = find(colX, cx), r = rowY.find(cy);
         int[] f = data.filterRange;
         if (f != null && filterListener != null && r == f[0] && c >= f[1] && c <= f[3]
                 && cx >= colX[c + 1] - CellPainter.filterButtonSize(rowY, r, density) - 6 * density) {
@@ -577,6 +578,10 @@ public final class SheetView extends View {
     }
 
     /** Index of the last tile across the sheet's {@code edges} at zoom {@code z}. */
+    private static int lastTile(RowAxis edges, float z) {
+        return (int) Math.ceil(edges.at(edges.length - 1) * z / TILE) - 1;
+    }
+
     private static int lastTile(float[] edges, float z) {
         return (int) Math.ceil(edges[edges.length - 1] * z / TILE) - 1;
     }
@@ -620,7 +625,8 @@ public final class SheetView extends View {
         final int gen = tileGen;
         final float z = tileZoom;
         final SheetData d = data;
-        final float[] cx = colX, ry = rowY;
+        final float[] cx = colX;
+        final RowAxis ry = rowY;
         final float hw = headerW, hh = headerH;
         tileHandler().post(() -> {
             Bitmap b = null;
@@ -646,7 +652,7 @@ public final class SheetView extends View {
     }
 
     /** Tile thread: the cells of one tile, or null out of memory. */
-    private Bitmap drawTile(SheetData d, float[] cx, float[] ry, float hw, float hh, float z, int tx, int ty) {
+    private Bitmap drawTile(SheetData d, float[] cx, RowAxis ry, float hw, float hh, float z, int tx, int ty) {
         Bitmap b;
         try {
             b = Bitmap.createBitmap(TILE, TILE, Bitmap.Config.RGB_565);
@@ -687,11 +693,8 @@ public final class SheetView extends View {
         dropTiles();
         float px = SIZE_FACTOR * density;
         int rows = data.rowCount;
-        float[] y = rowY.clone();
-        float extra = y.length > rows + 1 ? y[rows + 1] - y[rows] : 0;
-        for (int r = 0; r < rows; r++) y[r + 1] = y[r] + data.rowHeights[r] * 1.333f * px;
-        for (int r = rows; r < y.length - 1; r++) y[r + 1] = y[r] + extra;
-        rowY = y;
+        int extras = rowY.length - rows - 1;
+        rowY = data.rowHeights.pixels(1.333f * px, extras, Math.max(4f, data.defaultRowHeight * 1.333f * px));
         selRow = selCol = -1;
         clamp();
         invalidate();
@@ -778,7 +781,7 @@ public final class SheetView extends View {
     }
 
     public int firstVisibleRow() {
-        return Math.max(0, find(rowY, sy / zoom + rowY[frozenRows]));
+        return Math.max(0, rowY.find(sy / zoom + rowY.at(frozenRows)));
     }
 
     public int firstVisibleColumn() {
@@ -788,7 +791,7 @@ public final class SheetView extends View {
     public void restoreCell(int row, int column) {
         if (data == null || data.isEmpty()) return;
         sx = (colX[Math.min(column, data.colCount - 1)] - colX[frozenCols]) * zoom;
-        sy = (rowY[Math.min(row, data.rowCount - 1)] - rowY[frozenRows]) * zoom;
+        sy = (rowY.at(Math.min(row, data.rowCount - 1)) - rowY.at(frozenRows)) * zoom;
         clamp();
         invalidate();
     }
@@ -807,9 +810,9 @@ public final class SheetView extends View {
             }
         }
         if (row >= frozenRows) {
-            float t = headerH * zoom + rowY[row] * zoom - sy, b = headerH * zoom + rowY[lastR + 1] * zoom - sy;
+            float t = headerH * zoom + rowY.at(row) * zoom - sy, b = headerH * zoom + rowY.at(lastR + 1) * zoom - sy;
             if (t < frozenBottom() || b > h) {
-                sy = headerH * zoom + (rowY[row] + rowY[lastR + 1]) / 2f * zoom - (frozenBottom() + h) / 2f;
+                sy = headerH * zoom + (rowY.at(row) + rowY.at(lastR + 1)) / 2f * zoom - (frozenBottom() + h) / 2f;
             }
         }
         scroller.forceFinished(true);
@@ -920,11 +923,11 @@ public final class SheetView extends View {
         if (to <= from) return;
         curSy = psy;
         float hy = headerH * zoom;
-        int r0 = Math.max(minRow, find(rowY, (from - hy + psy) / zoom));
-        int r1 = Math.min(maxRow, find(rowY, (to - hy + psy) / zoom));
+        int r0 = Math.max(minRow, rowY.find((from - hy + psy) / zoom));
+        int r1 = Math.min(maxRow, rowY.find((to - hy + psy) / zoom));
         canvas.save();
         canvas.clipRect(0, from, hx, to);
-        for (int r = r0; r <= r1; r++) {
+        for (int r = r0; r <= r1; r = rowY.next(r)) {
             float t = cellTop(r), b = cellTop(r + 1);
             if (r == selRow) {
                 fill.setColor(HEADER_SELECTED);

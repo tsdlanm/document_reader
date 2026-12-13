@@ -60,7 +60,8 @@ final class CellPainter {
 
     private SheetData data;
     /** Prefix sums of column widths / row heights at zoom 1, in px; length count + 1. */
-    private float[] colX, rowY;
+    private float[] colX;
+    private RowAxis rowY;
     private float headerW, headerH, zoom;
     /** Horizontal and vertical scroll of the pane being drawn. */
     private float curSx, curSy;
@@ -79,7 +80,7 @@ final class CellPainter {
     }
 
     /** What to draw next. The arrays are not changed afterwards; new ones replace them. */
-    void set(SheetData data, float[] colX, float[] rowY, float headerW, float headerH, float zoom) {
+    void set(SheetData data, float[] colX, RowAxis rowY, float headerW, float headerH, float zoom) {
         if (data != this.data) reset();
         this.data = data;
         this.colX = colX;
@@ -97,8 +98,8 @@ final class CellPainter {
     }
 
     /** Size of a filter button at zoom 1, fitted to its header row. */
-    static float filterButtonSize(float[] rowY, int r, float density) {
-        return Math.max(4f, Math.min(16 * density, rowY[r + 1] - rowY[r] - 2));
+    static float filterButtonSize(RowAxis rowY, int r, float density) {
+        return Math.max(4f, Math.min(16 * density, rowY.at(r + 1) - rowY.at(r) - 2));
     }
 
     /** Index i such that edges[i] <= v < edges[i+1], clamped to valid cells. */
@@ -128,7 +129,7 @@ final class CellPainter {
     }
 
     private float cellTop(int r) {
-        return headerH * zoom + rowY[r] * zoom - curSy;
+        return headerH * zoom + rowY.at(r) * zoom - curSy;
     }
 
     /**
@@ -143,8 +144,8 @@ final class CellPainter {
         float hx = headerW * zoom, hy = headerH * zoom;
         int c0 = Math.max(minCol, find(colX, (left - hx + psx) / zoom));
         int c1 = Math.min(maxCol, find(colX, (right - hx + psx) / zoom));
-        int r0 = Math.max(minRow, find(rowY, (top - hy + psy) / zoom));
-        int r1 = Math.min(maxRow, find(rowY, (bottom - hy + psy) / zoom));
+        int r0 = Math.max(minRow, rowY.find((top - hy + psy) / zoom));
+        int r1 = Math.min(maxRow, rowY.find((bottom - hy + psy) / zoom));
         if (c1 < c0 || r1 < r0) return;
         float textPx = baseTextPx * zoom;
         float pad = 3 * density * zoom;
@@ -161,7 +162,7 @@ final class CellPainter {
         canvas.clipRect(left, top, right, bottom);
 
         // Cell fills.
-        for (int r = r0; r <= r1; r++) {
+        for (int r = r0; r <= r1; r = rowY.next(r)) {
             for (int c = c0; c <= c1; c++) {
                 int f = data.style(r, c).fillColor;
                 if (f == 0) continue;
@@ -185,8 +186,8 @@ final class CellPainter {
         drawBorders(canvas, r0, r1, c0, c1);
 
         // Text.
-        for (int r = r0; r <= r1; r++) {
-            if (rowY[r + 1] - rowY[r] <= 0) continue;
+        for (int r = r0; r <= r1; r = rowY.next(r)) {
+            if (rowY.at(r + 1) - rowY.at(r) <= 0) continue;
             for (int c = c0; c <= c1; c++) {
                 drawCellText(canvas, r, c, c1, textPx, pad, false);
             }
@@ -227,8 +228,8 @@ final class CellPainter {
         float hx = headerW * zoom, hy = headerH * zoom;
         int c0 = Math.max(minCol, find(colX, (left - hx + psx) / zoom));
         int c1 = Math.min(maxCol, find(colX, (right - hx + psx) / zoom));
-        int r0 = Math.max(minRow, find(rowY, (top - hy + psy) / zoom));
-        int r1 = Math.min(maxRow, find(rowY, (bottom - hy + psy) / zoom));
+        int r0 = Math.max(minRow, rowY.find((top - hy + psy) / zoom));
+        int r1 = Math.min(maxRow, rowY.find((bottom - hy + psy) / zoom));
         if (c1 < c0 || r1 < r0) return;
         canvas.save();
         canvas.clipRect(left, top, right, bottom);
@@ -244,7 +245,7 @@ final class CellPainter {
             float x = cellLeft(c);
             canvas.drawLine(x, top, x, gb, line);
         }
-        for (int r = r0; r <= r1 + 1 && r < rowY.length; r++) {
+        for (int r = r0; r <= r1 + 1 && r < rowY.length; r = rowY.next(r)) {
             float y = cellTop(r);
             canvas.drawLine(left, y, gr, y, line);
         }
@@ -286,6 +287,12 @@ final class CellPainter {
         gridC0 = c0;
         gridRows = r1 - r0 + 1;
         gridCols = c1 - c0 + 1;
+        // A filter can collapse a million blank rows into a single screen.
+        // Consult the merge list directly when a dense lookup grid would be excessive.
+        if (visibleMerges.isEmpty() || (long) gridRows * gridCols > 65536) {
+            gridRows = 0;
+            return;
+        }
         int n = gridRows * gridCols;
         if (mergeGrid.length < n) mergeGrid = new int[n];
         java.util.Arrays.fill(mergeGrid, 0, n, 0);
@@ -318,8 +325,8 @@ final class CellPainter {
      * cell draws its right and bottom edge, the pane's first row and column also their top / left.
      */
     private void drawBorders(Canvas canvas, int r0, int r1, int c0, int c1) {
-        for (int r = r0; r <= r1; r++) {
-            if (rowY[r + 1] - rowY[r] <= 0) continue;
+        for (int r = r0; r <= r1; r = rowY.next(r)) {
+            if (rowY.at(r + 1) - rowY.at(r) <= 0) continue;
             float t = cellTop(r), b = cellTop(r + 1);
             for (int c = c0; c <= c1; c++) {
                 // Hidden columns draw nothing, not even their borders.

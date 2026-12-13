@@ -132,13 +132,53 @@ public class XlsxWorkbookTest {
                     assertEquals("First", data.text(1, 0));
                     assertEquals("Last", data.text(2, 0));
                     assertEquals(2, data.filterValues(0).size());
-                    float[] filtered = data.filteredHeights(java.util.Collections.singletonMap(0,
+                    RowAxis filtered = data.filteredHeights(java.util.Collections.singletonMap(0,
                             java.util.Collections.singleton("Last")), stop);
-                    assertEquals(0f, filtered[1], 0f);
-                    assertTrue(data.rowHeights[1] > 0);
-                    assertTrue(filtered[2] > 0);
+                    assertEquals(0f, filtered.height(1), 0f);
+                    assertTrue(data.rowHeights.height(1) > 0);
+                    assertTrue(filtered.height(2) > 0);
                     assertNull(data.filterValues(0, new AtomicBoolean(true)));
                 }
+            }
+        } finally {
+            file.delete();
+        }
+    }
+
+    @Test
+    public void lastExcelRowDoesNotAllocateTheGap() throws Exception {
+        File file = File.createTempFile("gap", ".xlsx");
+        try {
+            try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(file))) {
+                put(out, "workbook.xml", "<workbook><sheets><sheet id='a'/></sheets></workbook>");
+                put(out, "_rels/workbook.xml.rels", "<Relationships><Relationship Id='a' Type='r/worksheet'"
+                        + " Target='sheet.xml'/></Relationships>");
+                put(out, "sheet.xml", "<worksheet><sheetData>"
+                        + "<row r='1'><c r='A1' t='str'><v>Name</v></c></row>"
+                        + "<row r='50'/>"
+                        + "<row r='1048576' customHeight='1' ht='30'><c r='A1048576' t='str'><v>Bottom</v></c></row>"
+                        + "</sheetData><autoFilter ref='A1:A1048576'/></worksheet>");
+            }
+            try (ZipFile zip = new ZipFile(file)) {
+                SheetData sheet = XlsxWorkbook.open(zip, TestFiles.XML).loadSheet(0, 100);
+                assertEquals(1048576, sheet.rowCount);
+                assertEquals(2, sheet.storedRowCount());
+                assertEquals(2, sheet.rowHeights.runCount());
+                assertNull(sheet.text(500000, 0));
+                assertEquals("Bottom", sheet.text(1048575, 0));
+                assertArrayEquals(new int[]{1048575, 0}, sheet.search("Bottom", new AtomicBoolean()));
+                assertEquals(2, sheet.filterValues(0).size());
+                RowAxis axis = sheet.rowHeights.pixels(2f, 10, 30);
+                assertEquals(1048575, axis.find(axis.at(1048575)));
+                assertEquals(60f, axis.height(1048575), 0f);
+                sheet.filters.put(0, java.util.Collections.singleton("Bottom"));
+                sheet.applyFilter();
+                assertEquals(1048575, sheet.rowHeights.next(0));
+                assertEquals(1048575, sheet.rowHeights.find(15));
+                assertEquals(45f, sheet.rowHeights.at(1048576), 0f);
+                sheet.filters.clear();
+                sheet.applyFilter();
+                assertEquals(15f, sheet.rowHeights.height(500000), 0f);
             }
         } finally {
             file.delete();

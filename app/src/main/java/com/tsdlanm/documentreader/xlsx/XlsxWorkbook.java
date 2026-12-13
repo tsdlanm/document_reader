@@ -748,10 +748,15 @@ public final class XlsxWorkbook {
 
     // ------------------------------------------------------------------- sheet
 
+    private static void retainRow(List<SheetData.Row> rows, SheetData.Row row) {
+        if (row == null || (row.size == 0 && !row.hidden && row.height <= 0)) return;
+        row.trim();
+        rows.add(row);
+    }
+
     private SheetData readSheet(XmlPullParser p, long maxCells, String sheetPart)
             throws XmlPullParserException, IOException {
         List<SheetData.Row> rows = new ArrayList<>();
-        List<Integer> rowIndex = new ArrayList<>();
         List<float[]> colDefs = new ArrayList<>();
         List<int[]> merges = new ArrayList<>();
         float defaultRowHeight = 15f;
@@ -764,7 +769,6 @@ public final class XlsxWorkbook {
         List<SheetData.Picture> pictures = new ArrayList<>();
         int[] filterRange = null;
         Map<Integer, java.util.Set<String>> filterCols = new HashMap<>();
-        java.util.BitSet hiddenRows = new java.util.BitSet();
 
         SheetData.Row row = null;
         int rowNum = -1;
@@ -815,7 +819,7 @@ public final class XlsxWorkbook {
                 }
                 case "row": {
                     if (xml.cancelled()) throw new InterruptedIOException();
-                    if (row != null) row.trim();
+                    retainRow(rows, row);
                     if (cells >= maxCells) {
                         row = null;
                         truncated = true;
@@ -837,8 +841,7 @@ public final class XlsxWorkbook {
                     if (ht > 0 && ("1".equals(custom) || "true".equals(custom) || ht > defaultRowHeight)) {
                         row.height = Math.min(ht, 409f);
                     }
-                    rows.add(row);
-                    rowIndex.add(rowNum);
+                    row.number = rowNum;
                     colCursor = -1;
                     break;
                 }
@@ -912,7 +915,14 @@ public final class XlsxWorkbook {
             }
         }
 
-        if (row != null) row.trim();
+        retainRow(rows, row);
+        // OOXML normally orders rows. Sort only when the provider wrote them out of order.
+        for (int i = 1; i < rows.size(); i++) {
+            if (rows.get(i - 1).number > rows.get(i).number) {
+                java.util.Collections.sort(rows, (a, b) -> Integer.compare(a.number, b.number));
+                break;
+            }
+        }
         resolveSharedStrings(rows);
         // Pictures outside the data still need their rows and columns.
         for (SheetData.Picture pic : pictures) {
@@ -930,17 +940,7 @@ public final class XlsxWorkbook {
         }
         if (maxCol < 0) colCount = 0;
 
-        SheetData.Row[] rowArr = new SheetData.Row[Math.max(0, rowCount)];
-        float[] heights = new float[rowArr.length];
-        for (int i = 0; i < heights.length; i++) heights[i] = defaultRowHeight;
-        for (int i = 0; i < rows.size(); i++) {
-            int r = rowIndex.get(i);
-            if (r >= rowArr.length) continue;
-            SheetData.Row rr = rows.get(i);
-            if (rr.height > 0) heights[r] = rr.height;
-            if (rr.hidden) hiddenRows.set(r);
-            if (rr.size > 0) rowArr[r] = rr;
-        }
+        SheetData.Row[] rowArr = rows.toArray(new SheetData.Row[0]);
         float[] widths = new float[Math.max(0, colCount)];
         for (int i = 0; i < widths.length; i++) widths[i] = defaultColWidth;
         for (float[] def : colDefs) {
@@ -952,7 +952,7 @@ public final class XlsxWorkbook {
         }
         // Rich-text styles added while reading the cells join the table the sheet draws with.
         if (styleList.size() != styles.length) styles = styleList.toArray(new CellStyle[0]);
-        SheetData data = new SheetData(rowArr, colCount, heights, widths, merges, truncated, styles, date1904);
+        SheetData data = new SheetData(rowArr, rowCount, colCount, defaultRowHeight, widths, merges, truncated, styles, date1904);
         data.showGrid = showGrid;
         data.defaultRowHeight = defaultRowHeight;
         data.defaultColWidth = defaultColWidth;
@@ -962,11 +962,8 @@ public final class XlsxWorkbook {
             filterRange[2] = last;
             data.filterRange = filterRange;
             data.filters.putAll(filterCols);
-            data.filterHeights = new float[Math.max(0, last - filterRange[0])];
-            for (int r = filterRange[0] + 1; r <= last; r++) data.filterHeights[r - filterRange[0] - 1] = heights[r];
         }
-        // Hidden rows (by the user or the saved filter) show at zero height.
-        for (int r = hiddenRows.nextSetBit(0); r >= 0 && r < heights.length; r = hiddenRows.nextSetBit(r + 1)) heights[r] = 0;        // A pane frozen beyond the data would pin the whole sheet.
+        // A pane frozen beyond the data would pin the whole sheet.
         data.frozenRows = Math.min(frozenRows, Math.max(0, rowCount - 1));
         data.frozenCols = Math.min(frozenCols, Math.max(0, colCount - 1));
         return data;

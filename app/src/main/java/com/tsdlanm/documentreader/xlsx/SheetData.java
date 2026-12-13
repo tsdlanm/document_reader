@@ -12,6 +12,7 @@ public final class SheetData {
     static final byte TEXT = 0, NUMBER = 1, EMPTY = 2, SHARED = 3;
 
     static final class Row {
+        int number;
         int size;
         // char: column (< 16384) and style indexes (< 64000) fit in 16 bits, half of an int.
         char[] cols = new char[4];
@@ -74,7 +75,7 @@ public final class SheetData {
     public final int rowCount;
     public final int colCount;
     /** Row heights in points (0 for hidden rows). */
-    public final float[] rowHeights;
+    public volatile RowAxis rowHeights;
     /** Column widths in pixels at 96 dpi (0 for hidden columns). */
     public final float[] colWidths;
     /** Merged ranges as {firstRow, firstCol, lastRow, lastCol}. */
@@ -94,47 +95,76 @@ public final class SheetData {
      */
     public int[] filterRange;
     public final java.util.Map<Integer, java.util.Set<String>> filters = new java.util.HashMap<>();
-    /** Heights the rows below the filter header have when shown. */
-    float[] filterHeights;
-
-    /** Sorted distinct texts of a column below the filter header ("" for empty cells). */
+    /** Distinct filter values, counting a gap of any length as a single blank. */
     public List<String> filterValues(int col) {
         return filterValues(col, new AtomicBoolean());
     }
 
     public List<String> filterValues(int col, AtomicBoolean cancelled) {
         java.util.TreeSet<String> out = new java.util.TreeSet<>(NATURAL);
-        for (int r = filterRange[0] + 1; r <= filterRange[2] && r < rowCount; r++) {
+        int next = filterRange[0] + 1, last = filterRange[2];
+        if (cancelled.get()) return null;
+        for (Row row : rows) {
             if (cancelled.get()) return null;
-            String t = text(r, col);
-            out.add(t == null ? "" : t);
+            if (row.number < next) continue;
+            if (row.number > last) break;
+            if (row.number > next) out.add("");
+            String value = text(row.number, col);
+            out.add(value == null ? "" : value);
+            next = row.number + 1;
         }
+        if (next <= last) out.add("");
         return new ArrayList<>(out);
     }
 
-    /** Shows the rows matching every column's filter and hides the others. */
     public void applyFilter() {
-        float[] result = filteredHeights(filters, new AtomicBoolean());
-        if (result != null) System.arraycopy(result, 0, rowHeights, 0, result.length);
+        RowAxis result = filteredHeights(filters, new AtomicBoolean());
+        if (result != null) rowHeights = result;
     }
 
-    /** Compute a complete snapshot off the UI thread, without mutating the displayed sheet. */
-    public float[] filteredHeights(Map<Integer, Set<String>> selected, AtomicBoolean cancelled) {
-        if (filterRange == null || filterHeights == null) return null;
-        float[] result = rowHeights.clone();
-        for (int r = filterRange[0] + 1; r <= filterRange[2] && r < rowCount; r++) {
+    public RowAxis filteredHeights(Map<Integer, Set<String>> selected, AtomicBoolean cancelled) {
+        if (filterRange == null) return null;
+        return heights(selected, cancelled);
+    }
+
+    /** Build on the worker. A null selection preserves the hidden flags saved in the file. */
+    private RowAxis heights(Map<Integer, Set<String>> selected, AtomicBoolean cancelled) {
+        RowAxis.Builder axis = new RowAxis.Builder();
+        int first = selected == null ? rowCount : filterRange[0] + 1;
+        int end = selected == null ? rowCount : filterRange[2] + 1;
+        boolean blanks = true;
+        if (selected != null) {
+            for (Set<String> values : selected.values()) if (!values.contains("")) blanks = false;
+        }
+        if (cancelled.get()) return null;
+        for (Row row : rows) {
             if (cancelled.get()) return null;
-            boolean shown = true;
-            for (java.util.Map.Entry<Integer, java.util.Set<String>> f : selected.entrySet()) {
-                String t = text(r, f.getKey());
-                if (!f.getValue().contains(t == null ? "" : t)) {
-                    shown = false;
-                    break;
+            int r = row.number;
+            if (r >= rowCount) break;
+            gap(axis, r, first, end, blanks);
+            boolean shown = !row.hidden;
+            if (r >= first && r < end) {
+                shown = true;
+                for (Map.Entry<Integer, Set<String>> f : selected.entrySet()) {
+                    String value = text(r, f.getKey());
+                    if (!f.getValue().contains(value == null ? "" : value)) {
+                        shown = false;
+                        break;
+                    }
                 }
             }
-            result[r] = shown ? filterHeights[r - filterRange[0] - 1] : 0;
+            axis.add(r + 1, shown ? (row.height > 0 ? row.height : defaultRowHeight) : 0);
         }
-        return result;
+        gap(axis, rowCount, first, end, blanks);
+        return axis.build();
+    }
+
+    private void gap(RowAxis.Builder axis, int until, int first, int end, boolean blanks) {
+        if (!blanks) {
+            axis.add(Math.min(until, first), defaultRowHeight);
+            axis.add(Math.min(until, end), 0);
+        }
+        axis.add(until, defaultRowHeight);
     }
 
     /** Numbers in numeric order, then text, as Excel lists filter values; empty last. */
@@ -215,12 +245,13 @@ public final class SheetData {
     private final CellStyle[] styles;
     private final boolean date1904;
 
-    SheetData(Row[] rows, int colCount, float[] rowHeights, float[] colWidths, List<int[]> merges,
+    SheetData(Row[] rows, int rowCount, int colCount, float defaultHeight, float[] colWidths, List<int[]> merges,
               boolean truncated, CellStyle[] styles, boolean date1904) {
         this.rows = rows;
-        this.rowCount = rows.length;
+        this.rowCount = rowCount;
         this.colCount = colCount;
-        this.rowHeights = rowHeights;
+        this.defaultRowHeight = defaultHeight;
+        this.rowHeights = heights(null, new AtomicBoolean());
         this.colWidths = colWidths;
         this.merges = merges == null ? new ArrayList<int[]>() : merges;
         this.truncated = truncated;
@@ -232,6 +263,23 @@ public final class SheetData {
         return rowCount == 0 || colCount == 0;
     }
 
+    int storedRowCount() {
+        return rows.length;
+    }
+
+    private Row rowAt(int r) {
+        if (r < rows.length && rows[r].number == r) return rows[r];
+        int lo = 0, hi = rows.length - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            Row row = rows[mid];
+            if (row.number == r) return row;
+            if (row.number < r) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return null;
+    }
+
     private int index(Row row, int col) {
         return row == null ? -1 : row.find(col);
     }
@@ -239,7 +287,7 @@ public final class SheetData {
     /** Display text of a cell, or null when empty. */
     public String text(int r, int c) {
         if (r < 0 || r >= rowCount) return null;
-        Row row = rows[r];
+        Row row = rowAt(r);
         int i = index(row, c);
         if (i < 0) return null;
         String t = row.texts[i];
@@ -253,21 +301,21 @@ public final class SheetData {
     /** The value of a number cell, or NaN. */
     double number(int r, int c) {
         if (r < 0 || r >= rowCount) return Double.NaN;
-        Row row = rows[r];
+        Row row = rowAt(r);
         int i = index(row, c);
         return i >= 0 && row.kinds[i] == NUMBER ? row.nums[i] : Double.NaN;
     }
 
     public boolean isNumber(int r, int c) {
         if (r < 0 || r >= rowCount) return false;
-        Row row = rows[r];
+        Row row = rowAt(r);
         int i = index(row, c);
         return i >= 0 && row.kinds[i] == NUMBER;
     }
 
     public CellStyle style(int r, int c) {
         if (r < 0 || r >= rowCount) return CellStyle.DEFAULT;
-        Row row = rows[r];
+        Row row = rowAt(r);
         int i = index(row, c);
         return i < 0 ? CellStyle.DEFAULT : style(row.styles[i]);
     }
@@ -279,7 +327,7 @@ public final class SheetData {
     /** True when the cell has a value (not just formatting). */
     public boolean hasCell(int r, int c) {
         if (r < 0 || r >= rowCount) return false;
-        Row row = rows[r];
+        Row row = rowAt(r);
         int i = index(row, c);
         return i >= 0 && row.kinds[i] != EMPTY;
     }
@@ -298,10 +346,12 @@ public final class SheetData {
         int n = 0;
         int len = query.length();
         if (len == 0) return new int[0];
-        for (int r = 0; r < rowCount && n / 2 < MAX_HITS; r++) {
+        RowAxis visible = rowHeights;
+        for (Row row : rows) {
             if (cancelled.get()) return null;
-            Row row = rows[r];
-            if (row == null || rowHeights[r] <= 0) continue;
+            int r = row.number;
+            if (r >= rowCount || n / 2 >= MAX_HITS) break;
+            if (visible.height(r) <= 0) continue;
             for (int i = 0; i < row.size && n / 2 < MAX_HITS; i++) {
                 int c = row.cols[i];
                 if (c < colCount && colWidths[c] <= 0) continue;
