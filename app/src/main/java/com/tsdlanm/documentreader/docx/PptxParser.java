@@ -47,7 +47,7 @@ public final class PptxParser {
 
     private PptxParser(ZipFile zip, XmlFactory xml, String chartLabel) {
         this.zip = zip;
-        this.xml = xml;
+        this.xml = new ZipParts.Load(xml);
         this.chartLabel = chartLabel;
     }
 

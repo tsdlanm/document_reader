@@ -1,5 +1,7 @@
 package com.tsdlanm.documentreader.pdf;
 
+import com.tsdlanm.documentreader.util.DocumentLimits;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -113,8 +115,14 @@ public final class PdfAnnotations {
                 r.changed[i] = true;
             }
             if (!edits.isEmpty()) {
-                write(in, f, pages, edits, contents, out);
-                r.flattened = out;
+                try {
+                    write(in, f, pages, edits, contents, out);
+                    r.flattened = out;
+                } catch (DocumentLimits.LowSpace | DocumentLimits.TooLarge e) {
+                    // Keep links usable even if the optional annotated copy does not fit.
+                    //noinspection ResultOfMethodCallIgnored
+                    out.delete();
+                }
             }
             return r;
         } catch (IOException | RuntimeException | OutOfMemoryError e) {
@@ -343,8 +351,13 @@ public final class PdfAnnotations {
         try {
             FileChannel oc = os.getChannel();
             long size = in.size();
+            File directory = out.getAbsoluteFile().getParentFile();
+            if (directory == null) throw new IOException("Missing output directory");
+            DocumentLimits.checkSpace(directory, 0, size);
             for (long done = 0; done < size; ) {
-                long n = in.transferTo(done, size - done, oc);
+                long chunk = Math.min(1024 * 1024, size - done);
+                DocumentLimits.checkSpace(directory, done, chunk);
+                long n = in.transferTo(done, chunk, oc);
                 if (n <= 0) throw new IOException("Copy failed");
                 done += n;
             }
@@ -433,6 +446,7 @@ public final class PdfAnnotations {
                 ascii(b, "\n");
             }
             ascii(b, "startxref\n" + xrefAt + "\n%%EOF\n");
+            DocumentLimits.checkSpace(directory, size, b.size());
             b.writeTo(os);
         } finally {
             os.close();

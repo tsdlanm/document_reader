@@ -31,7 +31,8 @@ public final class XlsxWorkbook {
 
     public final List<Sheet> sheets = new ArrayList<>();
     private final ZipFile zip;
-    private final XmlFactory xml;
+    private final XmlFactory factory;
+    private XmlFactory xml;
     private boolean date1904;
     private String sharedStringsPart, stylesPart, themePart;
     private String[] sharedStrings;
@@ -47,7 +48,8 @@ public final class XlsxWorkbook {
 
     private XlsxWorkbook(ZipFile zip, XmlFactory xml) {
         this.zip = zip;
-        this.xml = xml;
+        this.factory = xml;
+        this.xml = new ZipParts.Load(xml);
     }
 
     public static boolean isXlsx(ZipFile zip) {
@@ -106,6 +108,8 @@ public final class XlsxWorkbook {
      * is marked truncated.
      */
     public synchronized SheetData loadSheet(int index, long maxCells) throws IOException, XmlPullParserException {
+        // Each selection has its own budget, including repeated visits to the same sheet.
+        xml = new ZipParts.Load(factory);
         // Styles first: rich-text runs in the shared strings use the theme colours.
         if (styles == null) {
             styles = readStyles();

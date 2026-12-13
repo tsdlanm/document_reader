@@ -16,6 +16,8 @@
     <string name="error_pdf_password">Password-protected PDFs are not supported.</string>
     <string name="error_permission">Storage permission is needed to open this file.</string>
     <string name="error_not_found">The file was not found or can no longer be accessed. Open it again from \"Open file\".</string>
+    <string name="error_cache_space">There is not enough storage for a temporary copy. Free up space and try again.</string>
+    <string name="error_size_limit">The document or its contents exceed the app size limit. Try a smaller version.</string>
     <string name="error_too_large">This file is too large for the memory of this device.</string>
     <string name="page_of">Page %1$d of %2$d</string>
     <string name="slide_of">Slide %1$d of %2$d</string>

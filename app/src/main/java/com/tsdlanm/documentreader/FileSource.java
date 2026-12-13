@@ -6,6 +6,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 
+import com.tsdlanm.documentreader.util.DocumentLimits;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -64,24 +66,21 @@ final class FileSource {
         }
         File dir = new File(ctx.getCacheDir(), "open");
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No cache dir");
-        File out = new File(dir, "doc_" + Integer.toHexString(uri.toString().hashCode()) + "_" + System.nanoTime());
-        InputStream in = ctx.getContentResolver().openInputStream(uri);
-        if (in == null) throw new IOException("Cannot open");
-        OutputStream os = new FileOutputStream(out);
+        clearStaleCopies(dir);
+        File out = File.createTempFile("doc_", ".tmp", dir);
+        boolean complete = false;
         try {
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-        } catch (IOException e) {
-            os.close();
-            //noinspection ResultOfMethodCallIgnored
-            out.delete();
-            throw e;
+            try (InputStream in = ctx.getContentResolver().openInputStream(uri);
+                 OutputStream os = new FileOutputStream(out)) {
+                if (in == null) throw new IOException("Cannot open");
+                DocumentLimits.copy(in, os, dir);
+            }
+            complete = true;
+            return out;
         } finally {
-            in.close();
-            os.close();
+            //noinspection ResultOfMethodCallIgnored
+            if (!complete) out.delete();
         }
-        return out;
     }
 
     static boolean isCacheCopy(Context ctx, File f) {
@@ -90,11 +89,13 @@ final class FileSource {
     }
 
     /** Removes copies left behind by earlier sessions (e.g. after a crash). */
-    static void clearCache(Context ctx, File keep) {
-        File[] files = new File(ctx.getCacheDir(), "open").listFiles();
+    private static void clearStaleCopies(File dir) {
+        // A second viewer may still be writing or reading a recent copy.
+        long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
+        File[] files = dir.listFiles();
         if (files == null) return;
         for (File f : files) {
-            if (!f.equals(keep)) {
+            if (f.lastModified() < cutoff) {
                 //noinspection ResultOfMethodCallIgnored
                 f.delete();
             }

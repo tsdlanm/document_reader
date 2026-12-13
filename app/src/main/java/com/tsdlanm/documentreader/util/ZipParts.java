@@ -15,9 +15,6 @@ import java.util.zip.ZipFile;
 
 /** Helpers for reading the parts of an Office Open XML (ZIP) package. */
 public final class ZipParts {
-    /** Upper bound for one uncompressed XML part; protects against zip bombs. */
-    private static final long MAX_PART_BYTES = 512L * 1024 * 1024;
-
     private ZipParts() {
     }
 
@@ -64,7 +61,8 @@ public final class ZipParts {
             throws IOException, XmlPullParserException {
         ZipEntry e = entry(zip, path);
         if (e == null) return null;
-        InputStream in = new Limited(zip.getInputStream(e), MAX_PART_BYTES);
+        if (e.getSize() > DocumentLimits.MAX_PART) throw new DocumentLimits.TooLarge();
+        InputStream in = xml.limitXml(new Limited(zip.getInputStream(e), DocumentLimits.MAX_PART));
         try {
             XmlPullParser p = xml.newParser();
             p.setInput(in, null);
@@ -139,28 +137,72 @@ public final class ZipParts {
         return sb.toString();
     }
 
+    /** All parsers for a single load share the same uncompressed byte allowance. */
+    public static final class Load implements XmlFactory {
+        private final XmlFactory factory;
+        private final Budget budget = new Budget(256L * 1024 * 1024);
+
+        public Load(XmlFactory factory) {
+            this.factory = factory;
+        }
+
+        @Override
+        public XmlPullParser newParser() throws XmlPullParserException {
+            return factory.newParser();
+        }
+
+        @Override
+        public InputStream limitXml(InputStream in) {
+            return new Limited(in, budget);
+        }
+    }
+
+    static final class Budget {
+        long left;
+
+        Budget(long bytes) {
+            left = bytes;
+        }
+    }
+
     /** Stops reading after a fixed number of bytes. */
     static final class Limited extends FilterInputStream {
-        private long left;
+        private final Budget budget;
 
         Limited(InputStream in, long limit) {
+            this(in, new Budget(limit));
+        }
+
+        Limited(InputStream in, Budget budget) {
             super(in);
-            left = limit;
+            this.budget = budget;
+        }
+
+        @Override
+        public long skip(long count) throws IOException {
+            if (count <= 0) return 0;
+            long skipped = super.skip(Math.min(count, budget.left));
+            budget.left -= skipped;
+            return skipped;
         }
 
         @Override
         public int read() throws IOException {
-            if (left <= 0) throw new IOException("Part too large");
+            if (budget.left == 0) {
+                if (super.read() == -1) return -1;
+                throw new DocumentLimits.TooLarge();
+            }
             int b = super.read();
-            if (b >= 0) left--;
+            if (b >= 0) budget.left--;
             return b;
         }
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            if (left <= 0) throw new IOException("Part too large");
-            int n = super.read(b, off, (int) Math.min(len, left));
-            if (n > 0) left -= n;
+            if (len == 0) return 0;
+            if (budget.left == 0) return read();
+            int n = super.read(b, off, (int) Math.min(len, budget.left));
+            if (n > 0) budget.left -= n;
             return n;
         }
     }

@@ -16,6 +16,8 @@
     <string name="error_pdf_password">PDF yang dilindungi kata sandi belum didukung.</string>
     <string name="error_permission">Izin penyimpanan diperlukan untuk membuka file ini.</string>
     <string name="error_not_found">File tidak ditemukan atau tidak bisa diakses lagi. Buka ulang lewat \"Buka file\".</string>
+    <string name="error_cache_space">Ruang penyimpanan tidak cukup untuk salinan sementara. Kosongkan ruang lalu coba lagi.</string>
+    <string name="error_size_limit">Ukuran dokumen atau isinya melebihi batas aplikasi. Coba buka versi yang lebih kecil.</string>
     <string name="error_too_large">File ini terlalu besar untuk memori perangkat ini.</string>
     <string name="page_of">Halaman %1$d dari %2$d</string>
     <string name="slide_of">Slide %1$d dari %2$d</string>

@@ -46,6 +46,7 @@ import com.tsdlanm.documentreader.pdf.PdfAnnotations;
 import com.tsdlanm.documentreader.pdf.PdfEngine;
 import com.tsdlanm.documentreader.pdf.PdfView;
 import com.tsdlanm.documentreader.util.AndroidXml;
+import com.tsdlanm.documentreader.util.DocumentLimits;
 import com.tsdlanm.documentreader.util.Tasks;
 import com.tsdlanm.documentreader.xlsx.CellPanel;
 import com.tsdlanm.documentreader.xlsx.SheetData;
@@ -195,7 +196,6 @@ public final class ViewerActivity extends Activity {
                     break;
                 case ZIP:
                     r.temp = FileSource.localFile(ctx, uri);
-                    FileSource.clearCache(ctx, r.temp);
                     r.zip = new ZipFile(r.temp);
                     if (DocxParser.isDocx(r.zip)) {
                         r.type = DocumentType.DOCX;
@@ -224,6 +224,10 @@ public final class ViewerActivity extends Activity {
         } catch (FileNotFoundException | SecurityException e) {
             r.error = R.string.error_not_found;
             r.notFound = true;
+        } catch (DocumentLimits.LowSpace e) {
+            r.error = R.string.error_cache_space;
+        } catch (DocumentLimits.TooLarge e) {
+            r.error = R.string.error_size_limit;
         } catch (OutOfMemoryError e) {
             r.error = R.string.error_too_large;
         } catch (Exception e) {
@@ -254,7 +258,6 @@ public final class ViewerActivity extends Activity {
             }
         }
         r.temp = FileSource.localFile(ctx, uri);
-        FileSource.clearCache(ctx, r.temp);
         ParcelFileDescriptor local = ParcelFileDescriptor.open(r.temp, ParcelFileDescriptor.MODE_READ_ONLY);
         try {
             r.pdf = PdfEngine.open(local);
@@ -695,17 +698,23 @@ public final class ViewerActivity extends Activity {
         final XlsxWorkbook wb = loaded.workbook;
         Tasks.io().execute(() -> {
             SheetData data = null;
+            int error = R.string.error_open;
             try {
                 data = wb.loadSheet(index, maxCells());
-            } catch (Exception | OutOfMemoryError ignored) {
+            } catch (DocumentLimits.TooLarge e) {
+                error = R.string.error_size_limit;
+            } catch (OutOfMemoryError e) {
+                error = R.string.error_too_large;
+            } catch (Exception ignored) {
                 // Shown as an empty sheet with an error below.
             }
+            final int errorMessage = error;
             final SheetData result = data;
             Tasks.main(() -> {
                 if (destroyed || token != sheetToken) return;
                 progress.setVisibility(View.GONE);
                 if (result == null) {
-                    sheetMessage.setText(R.string.error_open);
+                    sheetMessage.setText(errorMessage);
                     sheetMessage.setVisibility(View.VISIBLE);
                     return;
                 }

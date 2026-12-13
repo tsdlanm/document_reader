@@ -181,7 +181,7 @@ public final class DocxParser {
 
     private DocxParser(ZipFile zip, XmlFactory xml) {
         this.zip = zip;
-        this.xml = xml;
+        this.xml = new ZipParts.Load(xml);
     }
 
     public static boolean isDocx(ZipFile zip) {
