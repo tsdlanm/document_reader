@@ -26,10 +26,9 @@ import com.tsdlanm.documentreader.R;
 import com.tsdlanm.documentreader.docx.FontMatch;
 import com.tsdlanm.documentreader.util.MemoryBudget;
 import com.tsdlanm.documentreader.util.Tasks;
-import com.tsdlanm.documentreader.util.ZipImages;
+import com.tsdlanm.documentreader.util.PictureSource;
 
 import java.util.HashSet;
-import java.util.Set;
 import java.util.zip.ZipFile;
 
 /**
@@ -58,8 +57,8 @@ public final class SheetView extends View {
     private final RectF rect = new RectF();
     /** Cells drawn on the main thread (while pinching, and the gridlines under missing tiles). */
     private final CellPainter painter;
-    private final LruCache<String, Bitmap> images;
-    private final Set<String> loading = new HashSet<>(), failed = new HashSet<>();
+    private final PictureSource pictures = new PictureSource();
+    private final Paint picturePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private ZipFile zip;
     private int frozenRows, frozenCols;
     private final Paint.FontMetrics metrics = new Paint.FontMetrics();
@@ -94,13 +93,6 @@ public final class SheetView extends View {
         int tilesKb = MemoryBudget.cacheKb(context, 40);
         tiles = newTileCache(tilesKb);
         oldTiles = newTileCache(tilesKb);
-        int imagesKb = MemoryBudget.cacheKb(context, 20);
-        images = new LruCache<String, Bitmap>(imagesKb) {
-            @Override
-            protected int sizeOf(String key, Bitmap value) {
-                return Math.max(1, value.getByteCount() / 1024);
-            }
-        };
         headerText.setColor(HEADER_TEXT);
         headerText.setTextAlign(Paint.Align.CENTER);
         scroller = new OverScroller(context);
@@ -202,6 +194,7 @@ public final class SheetView extends View {
         FontMatch.removeListener(fontsChanged);
         // Tiles still queued are dropped.
         dropTiles();
+        tileHandler().post(pictures::clear);
         super.onDetachedFromWindow();
     }
 
@@ -213,8 +206,8 @@ public final class SheetView extends View {
     public void setData(SheetData d) {
         data = d;
         dropTiles();
-        images.evictAll();
-        failed.clear();
+        tileHandler().post(pictures::clear);
+        sizeTiles(getWidth(), getHeight());
         frozenRows = d == null ? 0 : d.frozenRows;
         frozenCols = d == null ? 0 : d.frozenCols;
         selRow = selCol = -1;
@@ -339,7 +332,7 @@ public final class SheetView extends View {
     /** Frees decoded pictures and cached text layouts when memory runs short; rebuilt on demand. */
     public void trimMemory(int level) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            images.evictAll();
+            tileHandler().post(pictures::clear);
             resetPainters();
             dropTiles();
             invalidate();
@@ -415,7 +408,6 @@ public final class SheetView extends View {
         lastSx = sx;
         lastSy = sy;
 
-        drawPictures(canvas, w, h);
         drawMatches(canvas, w, h);
         drawSelection(canvas, w, h);
 
@@ -431,7 +423,7 @@ public final class SheetView extends View {
      * The cells are drawn into tiles at the current zoom on a background thread, and the frames
      * only place those bitmaps, as in the Word page view: drawing the cells takes far longer than
      * a frame on a low-end phone. Where a tile is not ready yet the gridlines show, or the tiles of
-     * the previous zoom, scaled. Selection, pictures and headers are drawn over them directly.
+     * the previous zoom, scaled. Selection and headers are drawn over them directly.
      * Tiles cover the sheet in zoomed pixels from cell A1, so the frozen panes reuse the same tiles.
      */
     private static final int TILE = 384;
@@ -602,7 +594,7 @@ public final class SheetView extends View {
         boolean vertical = Math.abs(dy) >= Math.abs(dx);
         int extra = vertical ? tx1 - tx0 + 1 : ty1 - ty0 + 1;
         long visible = (long) (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
-        if ((visible + extra) * TILE * TILE * 2 / 1024 > tiles.maxSize()) return;
+        if ((visible + extra) * TILE * TILE * tileBytes() / 1024 > tiles.maxSize()) return;
         if (vertical) {
             int ty = dy > 0 ? ty1 + 1 : ty0 - 1;
             if (ty < 0 || ty > lastTile(rowY, zoom)) return;
@@ -655,7 +647,8 @@ public final class SheetView extends View {
     private Bitmap drawTile(SheetData d, float[] cx, RowAxis ry, float hw, float hh, float z, int tx, int ty) {
         Bitmap b;
         try {
-            b = Bitmap.createBitmap(TILE, TILE, Bitmap.Config.RGB_565);
+            b = Bitmap.createBitmap(TILE, TILE, d.pictures.isEmpty()
+                    ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888);
         } catch (OutOfMemoryError e) {
             return null;
         }
@@ -665,6 +658,7 @@ public final class SheetView extends View {
             tilePainter.set(d, cx, ry, hw, hh, z);
             tilePainter.drawPane(tileCanvas, hw * z + tx * TILE, hh * z + ty * TILE, 0, 0, TILE, TILE,
                     0, ry.length - 2, 0, cx.length - 2);
+            if (!d.pictures.isEmpty()) drawPictures(tileCanvas, d, cx, ry, z, tx, ty);
         } catch (RuntimeException e) {
             // The sheet changed meanwhile (a filter); this tile is dropped and drawn again.
             b = null;
@@ -702,68 +696,37 @@ public final class SheetView extends View {
 
     // ------------------------------------------------------------ pictures
 
-    /** Pictures and charts, each scrolled with the pane its top-left corner is in. */
-    private void drawPictures(Canvas canvas, int w, int h) {
-        if (data.pictures.isEmpty()) return;
-        float px = SIZE_FACTOR * density * zoom / EMU_PER_PX;
-        for (SheetData.Picture p : data.pictures) {
-            int fc = Math.min(p.fromCol, colX.length - 1), fr = Math.min(p.fromRow, rowY.length - 1);
-            scrollFor(fr, fc);
-            float l = cellLeft(fc) + p.fromColOff * px, t = cellTop(fr) + p.fromRowOff * px;
-            float r, b;
-            if (p.toCol >= 0) {
-                r = cellLeft(Math.min(p.toCol, colX.length - 1)) + p.toColOff * px;
-                b = cellTop(Math.min(p.toRow, rowY.length - 1)) + p.toRowOff * px;
-            } else {
-                r = l + p.width * px;
-                b = t + p.height * px;
-            }
-            if (r <= l || b <= t || r < 0 || b < 0 || l > w || t > h) continue;
-            canvas.save();
-            canvas.clipRect(fc < frozenCols ? headerW * zoom : Math.min(w, frozenRight()),
-                    fr < frozenRows ? headerH * zoom : Math.min(h, frozenBottom()), w, h);
-            rect.set(l, t, r, b);
+    /** Draw the part of each picture in this sheet tile, using the same zoom and row
+     * snapshot as the cells. Pane clipping and scrolling are applied to the finished tile. */
+    private void drawPictures(Canvas canvas, SheetData sheet, float[] cols, RowAxis rows,
+                              float z, int tx, int ty) {
+        float px = SIZE_FACTOR * density * z / EMU_PER_PX;
+        RectF bounds = new RectF();
+        for (SheetData.Picture p : sheet.pictures) {
+            int fc = Math.min(p.fromCol, cols.length - 1), fr = Math.min(p.fromRow, rows.length - 1);
+            float l = cols[fc] * z + p.fromColOff * px - tx * TILE;
+            float t = rows.at(fr) * z + p.fromRowOff * px - ty * TILE;
+            float r = p.toCol >= 0 ? cols[Math.min(p.toCol, cols.length - 1)] * z
+                    + p.toColOff * px - tx * TILE : l + p.width * px;
+            float b = p.toRow >= 0 ? rows.at(Math.min(p.toRow, rows.length - 1)) * z
+                    + p.toRowOff * px - ty * TILE : t + p.height * px;
+            if (r <= l || b <= t || r <= 0 || b <= 0 || l >= TILE || t >= TILE) continue;
+            bounds.set(l, t, r, b);
             if (p.shapes != null) {
-                ShapePainter.draw(canvas, p.shapes, rect, 1.333f * SIZE_FACTOR * density * zoom);
-                canvas.restore();
-                continue;
-            }
-            Bitmap bmp = p.part == null ? null : image(p.part, (r - l) / zoom);
-            if (bmp != null) {
-                canvas.drawBitmap(bmp, null, rect, bitmapPaint);
-            } else {
-                fill.setColor(PLACEHOLDER);
-                canvas.drawRect(rect, fill);
+                ShapePainter.draw(canvas, p.shapes, bounds, 1.333f * SIZE_FACTOR * density * z);
+            } else if (!pictures.draw(canvas, zip, p.part, bounds, null, 1f, picturePaint)) {
+                Paint placeholder = new Paint();
+                placeholder.setColor(PLACEHOLDER);
+                canvas.drawRect(bounds, placeholder);
                 if (p.part == null) {
-                    headerText.setTextSize(12 * density * Math.max(0.6f, Math.min(1.5f, zoom)));
-                    canvas.drawText(getContext().getString(R.string.chart), rect.centerX(), rect.centerY(), headerText);
+                    placeholder.setColor(HEADER_TEXT);
+                    placeholder.setTextAlign(Paint.Align.CENTER);
+                    placeholder.setTextSize(12 * density * Math.max(0.6f, Math.min(1.5f, z)));
+                    canvas.drawText(getContext().getString(R.string.chart), bounds.centerX(),
+                            bounds.centerY(), placeholder);
                 }
             }
-            canvas.restore();
         }
-    }
-
-    /** The decoded picture, or null while it loads (the view is redrawn when it arrives). */
-    private Bitmap image(final String part, float widthPx) {
-        final int targetW = Math.max(16, Math.min(2048, Math.round(widthPx * 2)));
-        final String key = part + "@" + targetW;
-        Bitmap b = images.get(key);
-        final ZipFile z = zip;
-        if (b != null || z == null || failed.contains(key) || !loading.add(key)) return b;
-        Tasks.io().execute(() -> {
-            final Bitmap bmp = ZipImages.decode(z, part, targetW, images.maxSize());
-            post(() -> {
-                loading.remove(key);
-                if (bmp == null) {
-                    failed.add(key);
-                } else if (zip == z) {
-                    // Pictures are keyed by part, so another sheet showing the same one uses it too.
-                    images.put(key, bmp);
-                    invalidate();
-                }
-            });
-        });
-        return null;
     }
 
     // -------------------------------------------------------------- search
@@ -971,7 +934,16 @@ public final class SheetView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 40), MemoryBudget.visibleKb(w, h, TILE, 2)));
+        sizeTiles(w, h);
         clamp();
+    }
+
+    private int tileBytes() {
+        return data == null || data.pictures.isEmpty() ? 2 : 4;
+    }
+
+    private void sizeTiles(int w, int h) {
+        tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 50),
+                MemoryBudget.visibleKb(w, h, TILE, tileBytes())));
     }
 }

@@ -30,10 +30,15 @@ final class Metafile {
 
     /** The picture about {@code targetW} pixels wide, or null when it is not a metafile we read. */
     static Bitmap render(byte[] data, int targetW, int limit) {
+        return render(data, targetW, limit, null);
+    }
+
+    /** Full picture bounds relative to a visible, screen-resolution output tile. */
+    static Bitmap render(byte[] data, int targetW, int limit, RectF full) {
         try {
             ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
-            if (data.length > 44 && b.getInt(0) == 1 && b.getInt(40) == 0x464D4520) return new Emf(b).draw(targetW, limit);
-            if (data.length > 18) return new Wmf(b).draw(targetW, limit);
+            if (data.length > 44 && b.getInt(0) == 1 && b.getInt(40) == 0x464D4520) return new Emf(b).draw(targetW, limit, full);
+            if (data.length > 18) return new Wmf(b).draw(targetW, limit, full);
         } catch (RuntimeException | OutOfMemoryError e) {
             // Corrupt or unexpected: shown as a placeholder.
             android.util.Log.w("Metafile", "cannot draw", e);
@@ -106,8 +111,15 @@ final class Metafile {
         }
 
         /** The bitmap for a picture whose device extent is {@code w} x {@code h} units. */
-        Bitmap start(RectF frame, int targetW, int limit) {
+        Bitmap start(RectF frame, int targetW, int limit, RectF full) {
             if (frame.width() <= 0 || frame.height() <= 0) return null;
+            if (full != null) {
+                // In this overload targetW and limit specify the clipped bitmap width and height.
+                Bitmap tile = Bitmap.createBitmap(targetW, limit, Bitmap.Config.ARGB_8888);
+                canvas = new Canvas(tile);
+                toBitmap.setRectToRect(frame, full, Matrix.ScaleToFit.FILL);
+                return tile;
+            }
             float scale = Math.max(1, targetW) / frame.width();
             int w = Math.round(frame.width() * scale), h = Math.round(frame.height() * scale);
             float shrink = 1f;
@@ -336,10 +348,10 @@ final class Metafile {
             super(b);
         }
 
-        Bitmap draw(int targetW, int limit) {
+        Bitmap draw(int targetW, int limit, RectF full) {
             // rclBounds: the device-unit box of everything drawn.
             RectF frame = new RectF(b.getInt(8), b.getInt(12), b.getInt(16) + 1, b.getInt(20) + 1);
-            Bitmap bmp = start(frame, targetW, limit);
+            Bitmap bmp = start(frame, targetW, limit, full);
             if (bmp == null) return null;
             int pos = 0, end = b.limit();
             while (pos + 8 <= end) {
@@ -644,7 +656,7 @@ final class Metafile {
             }
         }
 
-        Bitmap draw(int targetW, int limit) {
+        Bitmap draw(int targetW, int limit, RectF full) {
             int headerWords = b.getShort(start + 2);
             if (headerWords != 9) return null;
             int pos = start + 18;
@@ -652,7 +664,7 @@ final class Metafile {
             if (bounds == null) bounds = scanWindow(pos);
             if (bounds == null || bounds.width() == 0 || bounds.height() == 0) return null;
             RectF frame = new RectF(0, 0, Math.abs(bounds.width()), Math.abs(bounds.height()));
-            Bitmap bmp = start(frame, targetW, limit);
+            Bitmap bmp = start(frame, targetW, limit, full);
             if (bmp == null) return null;
             // The picture's box is the viewport; the window starts as that box and the records may
             // set their own (logical units in the thousands, flipped extents mirroring).

@@ -1,7 +1,6 @@
 package com.tsdlanm.documentreader.docx;
 
 import android.annotation.TargetApi;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
@@ -57,8 +56,10 @@ public final class PageLayout {
 
     /** Supplies decoded images and the current drawing scale to the items. */
     public interface Painter {
-        /** The bitmap for {@code item}, or null while it is still loading. */
-        Bitmap image(ImageItem item);
+        /** The UI can show temporary placeholders. Only workers decode original pictures. */
+        default boolean picture(Canvas canvas, ImageItem item, Paint paint) {
+            return false;
+        }
 
         /** Screen pixels per layout unit. */
         float scale();
@@ -533,26 +534,10 @@ public final class PageLayout {
             return p;
         }
 
-        /** Width of the whole picture at this item's scale (larger than the item when cropped). */
-        float fullWidth() {
-            return crop == null ? rect.width() : rect.width() / Math.max(0.05f, 1 - crop[0] - crop[2]);
-        }
-
         @Override
         void draw(Canvas c, Painter painter) {
-            // A spacer: the room an inline group of shapes takes in the text.
             if (part == null) return;
-            Bitmap b = painter.image(this);
-            if (b != null && crop != null) {
-                int w = b.getWidth(), h = b.getHeight();
-                android.graphics.Rect src = new android.graphics.Rect(Math.round(w * crop[0]), Math.round(h * crop[1]),
-                        Math.round(w * (1 - crop[2])), Math.round(h * (1 - crop[3])));
-                c.drawBitmap(b, src, rect, paint());
-            } else if (b != null) {
-                c.drawBitmap(b, null, rect, paint());
-            } else {
-                c.drawRect(rect, PLACEHOLDER_PAINT);
-            }
+            if (!painter.picture(c, this, paint())) c.drawRect(rect, PLACEHOLDER_PAINT);
         }
     }
 

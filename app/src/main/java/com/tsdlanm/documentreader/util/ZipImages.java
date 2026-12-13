@@ -30,13 +30,24 @@ public final class ZipImages {
 
     /** Returns null for missing, unsupported or corrupt images. EMF and WMF are drawn. */
     public static Bitmap decode(ZipFile zip, String part, int targetW, int cacheKb) {
-        int limit = pixelLimit(cacheKb);
+        return decodeWhole(zip, part, targetW, pixelLimit(cacheKb), cacheKb * 1024L);
+    }
+
+    /** Legacy formats without a region decoder. This bitmap is discarded immediately
+     * after painting. It does not have to fit a thumbnail cache. */
+    static Bitmap decodeFallback(ZipFile zip, String part, int targetW) {
+        long bytes = Math.min(64L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6);
+        return decodeWhole(zip, part, targetW, (int) (bytes / 4), bytes);
+    }
+
+    private static Bitmap decodeWhole(ZipFile zip, String part, int targetW, int limit, long maxBytes) {
         try {
             ZipEntry e = zip.getEntry(part);
             if (e == null || e.getSize() > 30L * 1024 * 1024) return null;
             String lower = part.toLowerCase(java.util.Locale.ROOT);
             if (lower.endsWith(".emf") || lower.endsWith(".wmf") || lower.endsWith(".emz") || lower.endsWith(".wmz")) {
-                return metafile(zip, e, lower.endsWith("z"), targetW, limit);
+                byte[] bytes = metafile(zip, e, lower.endsWith("z"));
+                return bytes == null ? null : Metafile.render(bytes, targetW, limit);
             }
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -50,14 +61,11 @@ public final class ZipImages {
             int sample = sampleSize(o.outWidth, o.outHeight, targetW, limit);
             BitmapFactory.Options d = new BitmapFactory.Options();
             d.inSampleSize = sample;
-            // Half the memory for photos; pictures that may be see-through (PNG watermarks, logos)
-            // keep their alpha.
-            String mime = o.outMimeType;
-            if (mime != null && mime.contains("jpeg")) d.inPreferredConfig = Bitmap.Config.RGB_565;
+            d.inPreferredConfig = Bitmap.Config.ARGB_8888;
             in = zip.getInputStream(e);
             try {
                 Bitmap decoded = BitmapFactory.decodeStream(in, null, d);
-                if (decoded != null && decoded.getByteCount() > cacheKb * 1024L) {
+                if (decoded != null && decoded.getByteCount() > maxBytes) {
                     decoded.recycle();
                     return null;
                 }
@@ -71,7 +79,7 @@ public final class ZipImages {
     }
 
     /** A Windows metafile, read whole (they are small) and drawn by {@link Metafile}. */
-    private static Bitmap metafile(ZipFile zip, ZipEntry e, boolean gzipped, int targetW, int limit) throws java.io.IOException {
+    static byte[] metafile(ZipFile zip, ZipEntry e, boolean gzipped) throws java.io.IOException {
         InputStream in = zip.getInputStream(e);
         try {
             if (gzipped) in = new java.util.zip.GZIPInputStream(in);
@@ -83,7 +91,7 @@ public final class ZipImages {
                 out.write(buf, 0, n);
                 if (out.size() > 30 * 1024 * 1024) return null;
             }
-            return Metafile.render(out.toByteArray(), targetW, limit);
+            return out.toByteArray();
         } finally {
             in.close();
         }

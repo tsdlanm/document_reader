@@ -31,7 +31,7 @@ import android.widget.Toast;
 import com.tsdlanm.documentreader.R;
 import com.tsdlanm.documentreader.util.MemoryBudget;
 import com.tsdlanm.documentreader.util.Tasks;
-import com.tsdlanm.documentreader.util.ZipImages;
+import com.tsdlanm.documentreader.util.PictureSource;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -66,10 +66,7 @@ public final class DocPageView extends View {
     private final OverScroller scroller;
     private final GestureDetector gestures;
     private final ScaleGestureDetector scaleGestures;
-    private final LruCache<String, Bitmap> images;
-    private final Set<String> loading = new HashSet<>();
-    private final Set<String> failedImages = new HashSet<>();
-
+    private final PictureSource pictures = new PictureSource();
     private PageLayout layout;
     /** Pages laid out so far; only touched on the UI thread. */
     private final List<PageLayout.Page> pages = new ArrayList<>();
@@ -77,17 +74,9 @@ public final class DocPageView extends View {
     /** Screen pixels per layout unit at zoom 1 (widest page fits the view). */
     private volatile float fit = 1f;
 
-    // Page bitmap cache (zoom 1). RGB_565: pages are opaque, and it halves the memory.
+    // Whole-page previews, with full-resolution tiles on top when necessary.
     private final LruCache<Integer, Bitmap> pageBitmaps;
     private final Set<Integer> rendering = new HashSet<>();
-    /** Pages drawn while one of their pictures was still loading; redrawn when it arrives. */
-    private final Set<Integer> waitingForImages = new HashSet<>();
-    /**
-     * Pictures decoded so far (UI thread). A page or tile drawn while a picture was missing is
-     * redrawn at once if a picture arrived meanwhile: its arrival may have come before the page
-     * was registered as waiting, and would otherwise be missed until the next zoom.
-     */
-    private int imageArrivals;
     private final ExecutorService renderer = Executors.newSingleThreadExecutor(r -> new Thread(() -> {
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
         r.run();
@@ -120,11 +109,6 @@ public final class DocPageView extends View {
 
     private final PageLayout.Painter painter = new PageLayout.Painter() {
         @Override
-        public Bitmap image(PageLayout.ImageItem item) {
-            return imageFor(item, fit);
-        }
-
-        @Override
         public float scale() {
             return drawScale;
         }
@@ -145,23 +129,14 @@ public final class DocPageView extends View {
         scroller = new OverScroller(context);
         setBackgroundColor(BACKGROUND);
 
-        int maxKb = MemoryBudget.cacheKb(context, 20);
-        images = new LruCache<String, Bitmap>(maxKb) {
-            @Override
-            protected int sizeOf(String key, Bitmap value) {
-                return Math.max(1, value.getByteCount() / 1024);
-            }
-        };
-        // A handful of screen-wide pages: enough for what is visible plus its neighbours.
-        int pagesKb = MemoryBudget.cacheKb(context, 45);
+        int pagesKb = MemoryBudget.cacheKb(context, 50);
         pageBitmaps = new LruCache<Integer, Bitmap>(pagesKb) {
             @Override
             protected int sizeOf(Integer key, Bitmap value) {
                 return Math.max(1, value.getByteCount() / 1024);
             }
         };
-        // Zoomed tiles (512 KB each): a couple of screens' worth.
-        int tilesKb = MemoryBudget.cacheKb(context, 35);
+        int tilesKb = MemoryBudget.cacheKb(context, 50);
         tiles = new LruCache<Long, Bitmap>(tilesKb) {
             @Override
             protected int sizeOf(Long key, Bitmap value) {
@@ -283,8 +258,10 @@ public final class DocPageView extends View {
         for (PageLayout.Page page : pages) page.releaseLayout();
         pages.clear();
         dropBitmaps();
-        renderer.shutdownNow();
-        images.evictAll();
+        if (!renderer.isShutdown()) {
+            renderer.execute(pictures::clear);
+            renderer.shutdown();
+        }
     }
 
     /**
@@ -294,10 +271,10 @@ public final class DocPageView extends View {
     public void trimMemory(int level) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             dropBitmaps();
-            images.evictAll();
+            if (!renderer.isShutdown()) renderer.execute(pictures::clear);
         } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             dropTiles();
-            images.trimToSize(images.size() / 2);
+            if (!renderer.isShutdown()) renderer.execute(pictures::clear);
             pageBitmaps.trimToSize(pageBitmaps.size() / 2);
         }
         invalidate();
@@ -307,7 +284,6 @@ public final class DocPageView extends View {
         renderGeneration++;
         pageBitmaps.evictAll();
         rendering.clear();
-        waitingForImages.clear();
         dropTiles();
     }
 
@@ -318,7 +294,7 @@ public final class DocPageView extends View {
         float anchor = contentH > 0 ? (sy + viewH / 2f) / (contentH * zoom) : 0f;
         viewW = w;
         viewH = h;
-        tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 35), MemoryBudget.visibleKb(w, h, TILE, 2)));
+        tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 50), MemoryBudget.visibleKb(w, h + TILE, TILE, 4)));
         layoutPages();
         // Rotation keeps the middle in view; a toolbar hiding or showing (same width) keeps the
         // scroll, so the page moves with the toolbar instead of jumping.
@@ -386,7 +362,6 @@ public final class DocPageView extends View {
                 if (i >= first - 3 && i <= last + 3) continue;
                 pages.get(i).releaseLayout();
                 pageBitmaps.remove(i);
-                waitingForImages.remove(i);
             }
         }
         visibleFirst = first;
@@ -401,9 +376,10 @@ public final class DocPageView extends View {
             float top = tops[i] * zoom - sy;
             rect.set(left, top, left + w, top + h);
             Bitmap cached = atFit || zooming ? pageBitmaps.get(i) : null;
-            if (cached != null) {
+            boolean useTiles = !atFit || pageScale(page) < fit;
+            if (cached != null && (zooming || !useTiles)) {
                 canvas.drawBitmap(cached, null, rect, bitmapPaint);
-            } else if (!atFit) {
+            } else if (useTiles) {
                 drawTiles(canvas, i, page, left, top, scale);
             } else {
                 canvas.drawRect(rect, white);
@@ -456,14 +432,13 @@ public final class DocPageView extends View {
     // ------------------------------------------------------- tiles when zoomed
 
     /** Tile edge in screen pixels. */
-    private static final int TILE = 512;
+    private static final int TILE = 320;
     /** Sharp tiles at the current zoom, keyed by {@link #tileKey}. */
     private final LruCache<Long, Bitmap> tiles;
     private final Set<Long> tileRequests = new HashSet<>();
     /** Zoom the cached tiles were made for (x1000); a different zoom needs new tiles. */
     private int tileZoom;
     private volatile int tileGeneration;
-    private boolean tilesWaitForImages;
     /** Visible pages, read by the render thread to skip tiles that scrolled away. */
     private volatile int visibleFirst, visibleLast;
 
@@ -518,8 +493,6 @@ public final class DocPageView extends View {
         final PageLayout.Page page = pages.get(index);
         final PageLayout l = layout;
         final int generation = tileGeneration;
-        final float imageScale = fit;
-        final int arrivals = imageArrivals;
         renderer.execute(() -> {
             // Zoom changed or the page scrolled well away meanwhile: not worth drawing.
             if (generation != tileGeneration || index < visibleFirst - 1 || index > visibleLast + 1) {
@@ -530,7 +503,7 @@ public final class DocPageView extends View {
             }
             Bitmap bmp;
             try {
-                bmp = Bitmap.createBitmap(TILE, TILE, Bitmap.Config.RGB_565);
+                bmp = Bitmap.createBitmap(TILE, TILE, Bitmap.Config.ARGB_8888);
             } catch (OutOfMemoryError e) {
                 Tasks.main(() -> tileRequests.remove(key));
                 return;
@@ -539,20 +512,7 @@ public final class DocPageView extends View {
             Canvas c = new Canvas(bmp);
             c.translate(-tx * TILE, -ty * TILE);
             c.scale(scale, scale);
-            final boolean[] missingImage = {false};
-            PageLayout.Painter p = new PageLayout.Painter() {
-                @Override
-                public Bitmap image(PageLayout.ImageItem item) {
-                    Bitmap b = imageFor(item, imageScale);
-                    if (b == null) missingImage[0] = true;
-                    return b;
-                }
-
-                @Override
-                public float scale() {
-                    return scale;
-                }
-            };
+            PageLayout.Painter p = renderPainter(scale);
             PageLayout.DRAW_LOCK.lock();
             try {
                 l.drawPage(c, page, p, ty * TILE / scale, (ty + 1) * TILE / scale);
@@ -563,14 +523,7 @@ public final class DocPageView extends View {
                 if (generation != tileGeneration || layout != l) return;
                 tileRequests.remove(key);
                 if (index < visibleFirst - 1 || index > visibleLast + 1) return;
-                if (missingImage[0] && arrivals != imageArrivals) {
-                    // A picture arrived while drawing: draw the tile again with it.
-                    invalidate();
-                    return;
-                }
                 tiles.put(key, bmp);
-                // Drawn without a picture that is still loading: redrawn when it arrives.
-                if (missingImage[0]) tilesWaitForImages = true;
                 invalidate();
             });
         });
@@ -591,14 +544,12 @@ public final class DocPageView extends View {
     private void requestRender(final int index) {
         if (rendering.contains(index) || pageBitmaps.get(index) != null) return;
         final PageLayout.Page page = pages.get(index);
-        double pixels = (double) page.width * page.height;
-        final float scale = Math.min(fit, (float) Math.sqrt(pageBitmaps.maxSize() * 256.0 / Math.max(1, pixels)));
+        final float scale = pageScale(page);
         final int w = Math.max(1, Math.round(page.width * scale));
         final int h = Math.max(1, Math.round(page.height * scale));
-        if ((index < visibleFirst || index > visibleLast) && !roomForPrefetch(Math.max(1, w * h / 512))) return;
+        if ((index < visibleFirst || index > visibleLast) && !roomForPrefetch(Math.max(1, w * h / 256))) return;
         final int generation = renderGeneration;
         final PageLayout l = layout;
-        final int arrivals = imageArrivals;
         rendering.add(index);
         renderer.execute(() -> {
             if (generation != renderGeneration || index < visibleFirst - 1 || index > visibleLast + 1) {
@@ -609,7 +560,7 @@ public final class DocPageView extends View {
             }
             Bitmap bmp;
             try {
-                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             } catch (OutOfMemoryError e) {
                 Tasks.main(() -> rendering.remove(index));
                 return;
@@ -617,20 +568,7 @@ public final class DocPageView extends View {
             bmp.eraseColor(Color.WHITE);
             Canvas c = new Canvas(bmp);
             c.scale(scale, scale);
-            final boolean[] missingImage = {false};
-            PageLayout.Painter p = new PageLayout.Painter() {
-                @Override
-                public Bitmap image(PageLayout.ImageItem item) {
-                    Bitmap b = imageFor(item, scale);
-                    if (b == null) missingImage[0] = true;
-                    return b;
-                }
-
-                @Override
-                public float scale() {
-                    return scale;
-                }
-            };
+            PageLayout.Painter p = renderPainter(scale);
             PageLayout.DRAW_LOCK.lock();
             try {
                 l.drawPage(c, page, p, 0, page.height);
@@ -644,15 +582,9 @@ public final class DocPageView extends View {
                     page.releaseLayout();
                     return;
                 }
-                if (missingImage[0] && arrivals != imageArrivals) {
-                    // A picture arrived while drawing: draw the page again with it.
-                    invalidate();
-                    return;
-                }
                 boolean onScreen = index >= visibleFirst && index <= visibleLast;
                 if (!onScreen && !roomForPrefetch(Math.max(1, bmp.getByteCount() / 1024))) return;
                 pageBitmaps.put(index, bmp);
-                if (missingImage[0]) waitingForImages.add(index);
                 if (onScreen) invalidate();
             });
         });
@@ -1032,41 +964,32 @@ public final class DocPageView extends View {
         else actionMode = startActionMode(selectionCallback, ActionMode.TYPE_FLOATING);
     }
 
-    /**
-     * Decoded picture for an image item, or null while it loads. Called on the UI thread and on
-     * the page-cache thread; {@code scale} is the fit-to-width scale.
-     */
-    private Bitmap imageFor(final PageLayout.ImageItem item, float scale) {
-        // Decode at twice the fit-to-width size: sharp enough when zoomed in a little.
-        final int targetW = Math.max(16, Math.min(2048, Math.round(item.fullWidth() * scale * 2)));
-        final String key = item.part + "@" + targetW;
-        Bitmap b = images.get(key);
-        final ZipFile z = zip;
-        if (b != null || z == null) return b;
-        synchronized (loading) {
-            if (failedImages.contains(key) || !loading.add(key)) return null;
-        }
-        Tasks.io().execute(() -> {
-            final Bitmap bmp = ZipImages.decode(z, item.part, targetW, images.maxSize());
-            Tasks.main(() -> {
-                synchronized (loading) {
-                    loading.remove(key);
-                    if (bmp == null) failedImages.add(key);
+    private float pageScale(PageLayout.Page page) {
+        double pixels = (double) page.width * page.height;
+        // Two 32-bit previews must fit. Visible tiles supply every remaining screen pixel.
+        return Math.min(fit, (float) Math.sqrt(pageBitmaps.maxSize() * 128.0 / Math.max(1, pixels)));
+    }
+
+    private PageLayout.Painter renderPainter(final float scale) {
+        return new PageLayout.Painter() {
+            @Override
+            public boolean picture(Canvas c, PageLayout.ImageItem item, Paint paint) {
+                // The shared effect paint can change on another page. Keep a local copy
+                // and release the text-layout lock while the worker reads the ZIP.
+                Paint local = new Paint(paint);
+                PageLayout.DRAW_LOCK.unlock();
+                try {
+                    return pictures.draw(c, zip, item.part, item.rect, item.crop, scale, local);
+                } finally {
+                    PageLayout.DRAW_LOCK.lock();
                 }
-                if (bmp == null || layout == null) return;
-                images.put(key, bmp);
-                imageArrivals++;
-                // Cached pages drawn without this picture are redrawn.
-                for (Integer page : waitingForImages) pageBitmaps.remove(page);
-                waitingForImages.clear();
-                if (tilesWaitForImages) {
-                    tilesWaitForImages = false;
-                    dropTiles();
-                }
-                invalidate();
-            });
-        });
-        return null;
+            }
+
+            @Override
+            public float scale() {
+                return scale;
+            }
+        };
     }
 
     private boolean thumbVisible() {
