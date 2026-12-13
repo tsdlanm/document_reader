@@ -75,7 +75,20 @@ public final class PageLayout {
         /** Top and bottom of the body text, set by the layout (NaN before). */
         float textTop = Float.NaN, textBottom = Float.NaN;
         /** Header and footer, laid out on first draw. */
-        List<Item> decorations;
+        volatile List<Item> decorations;
+
+        /** Keep page geometry and text for navigation and selection. Rebuild line layouts on demand. */
+        public void releaseLayout() {
+            decorations = null;
+            releaseItems(items);
+        }
+
+        private static void releaseItems(List<Item> items) {
+            for (Item item : items) {
+                if (item instanceof TextItem) ((TextItem) item).releaseLayout();
+                else if (item instanceof ClipItem) releaseItems(((ClipItem) item).items);
+            }
+        }
 
         Page(Sec sec, boolean firstOfSection, String number) {
             this.sec = sec;
@@ -123,6 +136,12 @@ public final class PageLayout {
      * they are finished, so the first pages can be shown long before a long document is done.
      * {@link #pages} must not be read by other threads until this returns.
      */
+    private volatile boolean cancelled;
+
+    public void cancel() {
+        cancelled = true;
+    }
+
     public void layout(Progress progress) {
         new BodyFlow(this, progress).run();
     }
@@ -221,7 +240,8 @@ public final class PageLayout {
 
     /** Header and footer items of a page; built lazily because they hold the page number. */
     List<Item> decorations(Page page) {
-        if (page.decorations != null) return page.decorations;
+        List<Item> previous = page.decorations;
+        if (previous != null) return previous;
         List<Item> out = new ArrayList<>();
         Sec s = page.sec;
         boolean first = page.firstOfSection && s.section.titlePage;
@@ -288,15 +308,29 @@ public final class PageLayout {
 
     /** Some consecutive lines of a paragraph layout. */
     static final class TextItem extends Item {
-        final Layout layout;
+        private volatile Layout layout;
+        final CharSequence text;
+        final int startOffset, endOffset;
+        private final boolean canRebuild;
+        private final boolean rtl;
+        private TextPaint paint;
+        private Layout.Alignment alignment;
+        private int width;
         final int first, last;
         final float x;
         final Tail tail;
         /** Justified paragraph: its full lines reach the right edge of the layout. */
         final boolean justified;
 
-        TextItem(Layout layout, int first, int last, float x, float y, Tail tail, boolean justified) {
+        TextItem(Layout layout, int first, int last, float x, float y, Tail tail, boolean justified,
+                 boolean rtl, boolean wrapped) {
             this.layout = layout;
+            this.rtl = rtl;
+            text = layout.getText();
+            startOffset = layout.getLineStart(first);
+            endOffset = layout.getLineEnd(last);
+            // Indented and split paragraphs retain their exact line breaks and shared layout.
+            canRebuild = !wrapped && first == 0 && last + 1 == layout.getLineCount();
             this.first = first;
             this.last = last;
             this.x = x;
@@ -306,8 +340,22 @@ public final class PageLayout {
             this.tail = last == layout.getLineCount() - 1 ? tail : null;
         }
 
+        synchronized void releaseLayout() {
+            if (!canRebuild || layout == null) return;
+            paint = layout.getPaint();
+            alignment = layout.getAlignment();
+            width = layout.getWidth();
+            layout = null;
+        }
+
+        synchronized Layout layout() {
+            if (layout == null) layout = build(text, paint, width, alignment, justified, rtl);
+            return layout;
+        }
+
         @Override
         void draw(Canvas c, Painter painter) {
+            Layout layout = layout();
             float dy = top - layout.getLineTop(first);
             c.save();
             // Clip to these lines only, so a paragraph split over two pages shows each line once.
@@ -315,7 +363,7 @@ public final class PageLayout {
             float slack = last == layout.getLineCount() - 1 ? 3 * UNIT : 0;
             c.clipRect(-100000f, top - UNIT, 100000f, bottom + slack);
             c.translate(x, dy);
-            drawShades(c);
+            drawShades(c, layout);
             layout.draw(c);
             c.restore();
             if (tail != null) tail.draw(c, layout, last, x, dy);
@@ -329,15 +377,15 @@ public final class PageLayout {
          * Shaded runs, drawn here rather than with BackgroundColorSpan, which leaves the space of
          * tabs unshaded (black title bars made of a tab-stretched run).
          */
-        private void drawShades(Canvas c) {
-            if (shades == null) shadeBoxes();
+        private void drawShades(Canvas c, Layout layout) {
+            if (shades == null) shadeBoxes(layout);
             for (int i = 0; i < shadeColors.length; i++) {
                 FILL_PAINT.setColor(shadeColors[i]);
                 c.drawRect(shades[4 * i], shades[4 * i + 1], shades[4 * i + 2], shades[4 * i + 3], FILL_PAINT);
             }
         }
 
-        private void shadeBoxes() {
+        private void shadeBoxes(Layout layout) {
             shades = new float[0];
             shadeColors = new int[0];
             if (!(layout.getText() instanceof Spanned)) return;
@@ -1206,7 +1254,7 @@ public final class PageLayout {
         /** Laid out justified (a justified paragraph without tabs). */
         boolean justify;
         Layout.Alignment align;
-        boolean rtl;
+        boolean rtl, wrapped;
 
         ParaBox(Paragraph para) {
             this.para = para;
@@ -1994,11 +2042,11 @@ public final class PageLayout {
                 if (it instanceof TextItem) {
                     TextItem ti = (TextItem) it;
                     int last = ti.first;
-                    Layout lay = ti.layout;
+                    Layout lay = ti.layout();
                     float dy = ti.top - lay.getLineTop(ti.first);
                     while (last < ti.last && dy + lay.getLineTop(last + 1) < y + h) last++;
                     if (ti.top >= y + h) continue;
-                    if (last < ti.last) it = new TextItem(lay, ti.first, last, ti.x, ti.top, null, ti.justified);
+                    if (last < ti.last) it = new TextItem(lay, ti.first, last, ti.x, ti.top, null, ti.justified, ti.rtl, true);
                 } else if (it.top >= y + h) {
                     continue;
                 }
@@ -2014,11 +2062,11 @@ public final class PageLayout {
             if (it instanceof TextItem) {
                 TextItem ti = (TextItem) it;
                 int last = ti.first;
-                Layout lay = ti.layout;
+                Layout lay = ti.layout();
                 float dy = ti.top - lay.getLineTop(ti.first);
                 while (last < ti.last && dy + lay.getLineBottom(last + 1) <= y + h + UNIT) last++;
                 if (ti.top >= y + h) continue;
-                if (last < ti.last) it = new TextItem(lay, ti.first, last, ti.x, ti.top, null, ti.justified);
+                if (last < ti.last) it = new TextItem(lay, ti.first, last, ti.x, ti.top, null, ti.justified, ti.rtl, true);
             } else if (it.top >= y + h) {
                 continue;
             }
@@ -2194,7 +2242,7 @@ public final class PageLayout {
         }
         if (box.layout == null) return;
         out.add(new TextItem(box.layout, 0, box.layout.getLineCount() - 1, x + box.offsetX, y, box.tail,
-                box.justify));
+                box.justify, box.rtl, box.wrapped));
         addInlinePictures(box, 0, box.layout.getLineCount() - 1, x + box.offsetX, y, out);
     }
 
@@ -2493,6 +2541,7 @@ public final class PageLayout {
             Sec previous = null;
             int start = 0;
             for (int i = 0; i <= blocks.size(); i++) {
+                if (l.cancelled) throw new java.util.concurrent.CancellationException();
                 boolean end = i == blocks.size();
                 if (!end && !(blocks.get(i) instanceof SectionBreak)) continue;
                 Section s = end ? l.doc.lastSection : ((SectionBreak) blocks.get(i)).section;
@@ -2542,6 +2591,7 @@ public final class PageLayout {
             Table pending = null;
             float pendingY = 0;
             for (int i = 0; i < blocks.size(); i++) {
+                if (l.cancelled) throw new java.util.concurrent.CancellationException();
                 Block b = blocks.get(i);
                 if (b instanceof Table && pending == null) {
                     Table t = (Table) b;
@@ -2657,9 +2707,9 @@ public final class PageLayout {
                 }
                 if (it instanceof TextItem) {
                     TextItem ti = (TextItem) it;
-                    float dy = ti.top - ti.layout.getLineTop(ti.first);
+                    float dy = ti.top - ti.layout().getLineTop(ti.first);
                     for (int line = ti.first; line <= ti.last; line++) {
-                        spans.add(new float[]{dy + ti.layout.getLineTop(line), dy + ti.layout.getLineBottom(line)});
+                        spans.add(new float[]{dy + ti.layout().getLineTop(line), dy + ti.layout().getLineBottom(line)});
                     }
                 } else if (it instanceof ImageItem || it instanceof ShapeItem) {
                     spans.add(new float[]{it.top, it.bottom});
@@ -3018,7 +3068,7 @@ public final class PageLayout {
                     page.items.add(shadeItem(box.para, left(), box.width, y, y + lay.getLineBottom(last) - startTop));
                 }
                 page.items.add(new TextItem(lay, line, last, left() + box.offsetX, y, box.tail,
-                        box.justify));
+                        box.justify, box.rtl, box.wrapped));
                 addInlinePictures(box, line, last, left() + box.offsetX, y, page.items);
                 y += lay.getLineBottom(last) - startTop;
                 line = last + 1;
@@ -3164,6 +3214,7 @@ public final class PageLayout {
                 lay = buildIndented(box, li, ri);
                 changed = true;
             }
+            box.wrapped = changed;
             box.layout = lay;
         }
 

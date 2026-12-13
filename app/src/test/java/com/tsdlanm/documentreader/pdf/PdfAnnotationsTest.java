@@ -72,6 +72,29 @@ public class PdfAnnotationsTest {
     }
 
     @Test
+    public void virtualUpdateMatchesAnnotatedFileEvenAcrossBoundary() throws Exception {
+        File original = sample();
+        File copy = tmp.newFile("comparison.pdf");
+        try (FileInputStream input = new FileInputStream(original)) {
+            PdfAnnotations.Result overlay = PdfAnnotations.read(input.getChannel(), 2, null);
+            assertNotNull(overlay.update);
+            assertNull(overlay.flattened);
+            PdfAnnotations.read(input.getChannel(), 2, copy);
+            byte[] expected = java.nio.file.Files.readAllBytes(copy.toPath());
+            assertEquals(expected.length, original.length() + overlay.update.size());
+            byte[] all = new byte[expected.length];
+            assertEquals(all.length, overlay.update.read(input.getChannel(), original.length(), 0, all.length, all));
+            org.junit.Assert.assertArrayEquals(expected, all);
+            for (long offset : new long[]{0, original.length() - 7, original.length(), expected.length - 1, expected.length}) {
+                byte[] part = new byte[97];
+                int count = overlay.update.read(input.getChannel(), original.length(), offset, part.length, part);
+                assertEquals(Math.min(part.length, expected.length - offset), count);
+                for (int i = 0; i < count; i++) assertEquals(expected[(int) offset + i], part[i]);
+            }
+        }
+    }
+
+    @Test
     public void drawsAppearancesIntoACopyAndCollectsLinks() throws IOException {
         File in = sample();
         File out = new File(tmp.getRoot(), "flat.pdf");

@@ -45,6 +45,7 @@ import com.tsdlanm.documentreader.docx.PageLayout;
 import com.tsdlanm.documentreader.docx.PptxParser;
 import com.tsdlanm.documentreader.pdf.PdfAnnotations;
 import com.tsdlanm.documentreader.pdf.PdfEngine;
+import com.tsdlanm.documentreader.pdf.PdfOverlay;
 import com.tsdlanm.documentreader.pdf.PdfView;
 import com.tsdlanm.documentreader.util.AndroidXml;
 import com.tsdlanm.documentreader.util.DocumentLimits;
@@ -337,6 +338,7 @@ public final class ViewerActivity extends Activity {
     }
 
     private static void closeLoaded(Loaded r) {
+        if (r.pages != null) r.pages.cancel();
         if (r.reader != null) r.reader.close();
         r.reader = null;
         if (r.pdf != null) r.pdf.close();
@@ -445,7 +447,7 @@ public final class ViewerActivity extends Activity {
 
     /**
      * After the PDF shows: finds its links and, if it has annotations (signature stamps, filled
-     * forms, highlights), switches to a copy with them drawn in.
+     * forms, highlights), renders an incremental update over the original bytes.
      */
     private void readAnnotations(final Loaded r) {
         final Context app = getApplicationContext();
@@ -458,9 +460,6 @@ public final class ViewerActivity extends Activity {
             ParcelFileDescriptor pfd = null;
             FileInputStream in = null;
             try {
-                File dir = new File(app.getCacheDir(), "open");
-                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No cache dir");
-                out = new File(dir, "flat_" + System.nanoTime());
                 if (r.temp != null) {
                     in = new FileInputStream(r.temp);
                 } else {
@@ -468,12 +467,36 @@ public final class ViewerActivity extends Activity {
                     if (pfd == null) throw new IOException("Cannot open");
                     in = new FileInputStream(pfd.getFileDescriptor());
                 }
-                res = PdfAnnotations.read(in.getChannel(), pageCount, out, cancelled);
-                if (res != null && res.flattened != null) {
-                    flat = PdfEngine.open(ParcelFileDescriptor.open(res.flattened, ParcelFileDescriptor.MODE_READ_ONLY));
-                    if (flat.pageCount != pageCount) {
-                        flat.close();
-                        flat = null;
+                res = PdfAnnotations.read(in.getChannel(), pageCount, null, cancelled);
+                if (res != null && res.update != null && !cancelled.get()) {
+                    // Avoid a full file copy for small updates. The proxy owns a duplicate descriptor.
+                    if (Build.VERSION.SDK_INT >= 26 && res.update.size() <= 2 * 1024 * 1024) {
+                        try {
+                            flat = PdfOverlay.open(app, in, res.update);
+                            if (flat.pageCount != pageCount) {
+                                flat.close();
+                                flat = null;
+                            }
+                        } catch (IOException | RuntimeException ignored) {
+                            // Some devices or providers cannot proxy this file. Use the disk fallback.
+                        }
+                    }
+                    if (flat == null && !cancelled.get()) {
+                        File dir = new File(app.getCacheDir(), "open");
+                        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("No cache dir");
+                        out = File.createTempFile("flat_", ".pdf", dir);
+                        PdfAnnotations.writeCopy(in.getChannel(), res.update, out, cancelled);
+                        ParcelFileDescriptor copy = ParcelFileDescriptor.open(out, ParcelFileDescriptor.MODE_READ_ONLY);
+                        try {
+                            flat = PdfEngine.open(copy);
+                        } catch (IOException | RuntimeException | OutOfMemoryError error) {
+                            closeQuietly(copy);
+                            throw error;
+                        }
+                        if (flat.pageCount != pageCount) {
+                            flat.close();
+                            flat = null;
+                        }
                     }
                 }
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
@@ -497,7 +520,7 @@ public final class ViewerActivity extends Activity {
             Tasks.main(() -> {
                 if (destroyed || loaded != r || pdfView == null || r.pdf == null) {
                     if (engine != null) engine.close();
-                    if (engine != null) {
+                    if (file != null) {
                         //noinspection ResultOfMethodCallIgnored
                         file.delete();
                     }
@@ -591,7 +614,7 @@ public final class ViewerActivity extends Activity {
     private void restoreDocumentPosition() {
         if (destroyed || resumeIndex <= 0) return;
         if (docList != null) {
-            if (docAdapter.getCount() <= resumeIndex && loaded.reader != null) {
+            if (docAdapter.getCount() <= resumeIndex && (loaded.reader != null || readingMore)) {
                 readMore();
                 return;
             }
@@ -636,6 +659,7 @@ public final class ViewerActivity extends Activity {
                 Tasks.main(() -> {
                     if (destroyed) return;
                     readingMore = finishForPages = finishForJump = false;
+                    resumeIndex = 0;
                     progress.setVisibility(View.GONE);
                     Toast.makeText(this, messageId, Toast.LENGTH_LONG).show();
                     ActionBar bar = getActionBar();
@@ -655,6 +679,7 @@ public final class ViewerActivity extends Activity {
         if (extra != null) {
             laidOut.addAll(extra.pages);
             if (docPages != null) docPages.addPages(extra.pages);
+            else for (PageLayout.Page page : extra.pages) page.releaseLayout();
         }
         if (docAdapter != null) docAdapter.append(more.blocks);
         if (reader.hasMore()) {
@@ -664,6 +689,11 @@ public final class ViewerActivity extends Activity {
             if (!slides) loaded.pages = PageLayout.create(loaded.doc);
         }
         readingMore = false;
+        if (slides && finishForPages && docList != null) {
+            finishForPages = false;
+            progress.setVisibility(View.GONE);
+            toggleDocMode();
+        }
         if (docList != null && resumeIndex > 0) docList.post(this::restoreDocumentPosition);
         updatePageSubtitle();
         if (loaded.reader == null) {
@@ -718,6 +748,7 @@ public final class ViewerActivity extends Activity {
                     if (destroyed || loaded == null || loaded.pages != l) return;
                     laidOut.addAll(batch);
                     if (docPages != null) docPages.addPages(batch);
+                    else for (PageLayout.Page page : batch) page.releaseLayout();
                     updatePageSubtitle();
                     invalidateOptionsMenu();
                 }));
@@ -754,7 +785,7 @@ public final class ViewerActivity extends Activity {
 
     /** Switches between print layout and the flowing reading mode. */
     private void toggleDocMode() {
-        if (docList != null && loaded.type == DocumentType.DOCX && (loaded.reader != null || readingMore)) {
+        if (docList != null && (readingMore || (loaded.type == DocumentType.DOCX && loaded.reader != null))) {
             finishForPages = true;
             progress.setVisibility(View.VISIBLE);
             progress.bringToFront();
@@ -1344,7 +1375,7 @@ public final class ViewerActivity extends Activity {
         super.onTrimMemory(level);
         if (pdfView != null) pdfView.trimMemory(level);
         if (docPages != null) docPages.trimMemory(level);
-        if (docAdapter != null) docAdapter.release();
+        if (docAdapter != null) docAdapter.trimMemory();
         if (sheetView != null) sheetView.trimMemory(level);
     }
 

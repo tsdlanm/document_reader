@@ -123,7 +123,7 @@ public final class PdfView extends View {
         // A few screen-wide pages: enough for the visible pages and their neighbours. Capped, as a
         // share of the heap alone grew to 128 MB; smaller still on low-RAM phones.
         compact = MemoryBudget.low(context);
-        int maxKb = MemoryBudget.kb(context, 32 * 1024, 6, 3, compact ? 2 : 4);
+        int maxKb = MemoryBudget.cacheKb(context, 50);
         cache = new LruCache<Integer, Bitmap>(maxKb) {
             @Override
             protected int sizeOf(Integer key, Bitmap value) {
@@ -348,12 +348,9 @@ public final class PdfView extends View {
             dropTiles();
             layoutPages();
         }
-        // Room for the tiles that can show at once (a screen, plus the part tiles cut at its
-        // edges) and half again, so that panning back and forth keeps them.
-        long visible = (long) (w / TILE + 2) * (h / TILE + 2);
-        int tileKb = (int) (visible * 3 / 2 * TILE * TILE * (compact ? 2 : 4) / 1024);
-        tiles.resize(Math.max(1024, tileKb));
-        oldTiles.resize(Math.max(1024, tileKb));
+        int visible = MemoryBudget.visibleKb(w, h, TILE, compact ? 2 : 4);
+        tiles.resize(Math.max(visible, Math.min(MemoryBudget.cacheKb(getContext(), 38), visible * 3 / 2)));
+        oldTiles.resize(Math.min(MemoryBudget.cacheKb(getContext(), 12), visible));
         // Rotation keeps the middle in view; a toolbar hiding or showing (same width) keeps the
         // scroll, so the page moves with the toolbar instead of jumping.
         if (contentH > 0 && widthChanged) sy = anchor * contentH * zoom - h / 2f;
@@ -415,6 +412,11 @@ public final class PdfView extends View {
         if (engine == null || tops.length == 0) return;
         int first = pageAt(sy / zoom);
         int last = pageAt((sy + viewH) / zoom);
+        if (visibleFirst != first || visibleLast != last) {
+            for (int i = Math.max(0, visibleFirst - 3); i <= visibleLast + 3; i++) {
+                if (i < first - 3 || i > last + 3) cache.remove(i);
+            }
+        }
         visibleFirst = first;
         visibleLast = last;
         for (int i = first; i <= last; i++) {
@@ -463,6 +465,9 @@ public final class PdfView extends View {
                 oldTiles = tiles;
                 oldZoom = tileZoom;
                 tiles = t;
+                int active = oldTiles.maxSize();
+                oldTiles.resize(tiles.maxSize());
+                tiles.resize(active);
             }
             pendingTiles.clear();
             staleTiles.clear();
@@ -550,6 +555,7 @@ public final class PdfView extends View {
                 if (tileWanted.isWanted(tile) && !e.isClosed()) tiles.trimToSize(tiles.size() / 2);
                 return;
             }
+            if (!tileWanted.isWanted(tile)) return;
             tiles.put(tile.key, bitmap);
             staleTiles.remove(tile.key);
             invalidate();
@@ -581,8 +587,9 @@ public final class PdfView extends View {
         if (engine == null || pending.get(i) || (!stalePages.get(i) && cache.get(i) != null)) return;
         int w = Math.max(1, Math.round(ws[i]));
         int h = Math.max(1, Math.round(hs[i]));
-        if ((long) w * h > MAX_PAGE_PIXELS) {
-            float f = (float) Math.sqrt(MAX_PAGE_PIXELS / ((double) w * h));
+        long maxPixels = Math.min(MAX_PAGE_PIXELS, cache.maxSize() * 1024L / (compact ? 4 : 8));
+        if ((long) w * h > maxPixels) {
+            float f = (float) Math.sqrt(maxPixels / ((double) w * h));
             w = Math.max(1, (int) (w * f));
             h = Math.max(1, (int) (h * f));
         }
@@ -606,6 +613,7 @@ public final class PdfView extends View {
             }
             // An original render already in flight can fill a blank until the annotated one arrives.
             if (!current && (!onScreen || cache.get(index) != null)) return;
+            if (!wanted.isWanted(index)) return;
             if (!onScreen && !roomForPrefetch(bitmapKb)) return;
             cache.put(index, bitmap);
             if (current) stalePages.delete(index);

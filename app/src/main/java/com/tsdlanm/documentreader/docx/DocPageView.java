@@ -92,7 +92,7 @@ public final class DocPageView extends View {
         r.run();
     }, "page-render"));
     /** Bumped when the bitmap size changes; results of older renders are dropped. */
-    private int renderGeneration;
+    private volatile int renderGeneration;
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private float[] tops = new float[0];
     private float contentH;
@@ -144,7 +144,7 @@ public final class DocPageView extends View {
         scroller = new OverScroller(context);
         setBackgroundColor(BACKGROUND);
 
-        int maxKb = MemoryBudget.kb(context, 24 * 1024, 8, 0, 2);
+        int maxKb = MemoryBudget.cacheKb(context, 20);
         images = new LruCache<String, Bitmap>(maxKb) {
             @Override
             protected int sizeOf(String key, Bitmap value) {
@@ -152,7 +152,7 @@ public final class DocPageView extends View {
             }
         };
         // A handful of screen-wide pages: enough for what is visible plus its neighbours.
-        int pagesKb = MemoryBudget.kb(context, 32 * 1024, 5, 3, 2);
+        int pagesKb = MemoryBudget.cacheKb(context, 45);
         pageBitmaps = new LruCache<Integer, Bitmap>(pagesKb) {
             @Override
             protected int sizeOf(Integer key, Bitmap value) {
@@ -160,7 +160,7 @@ public final class DocPageView extends View {
             }
         };
         // Zoomed tiles (512 KB each): a couple of screens' worth.
-        int tilesKb = MemoryBudget.kb(context, 16 * 1024, 8, 2, 2);
+        int tilesKb = MemoryBudget.cacheKb(context, 35);
         tiles = new LruCache<Long, Bitmap>(tilesKb) {
             @Override
             protected int sizeOf(Long key, Bitmap value) {
@@ -245,6 +245,11 @@ public final class DocPageView extends View {
     /** Appends pages as the layout finishes them. */
     public void addPages(List<PageLayout.Page> more) {
         if (layout == null || more.isEmpty()) return;
+        int index = pages.size();
+        for (PageLayout.Page page : more) {
+            if (index < visibleFirst - 3 || index > visibleLast + 3) page.releaseLayout();
+            index++;
+        }
         pages.addAll(more);
         layoutPages();
         invalidate();
@@ -273,9 +278,10 @@ public final class DocPageView extends View {
     public void release() {
         clearSelection();
         layout = null;
+        for (PageLayout.Page page : pages) page.releaseLayout();
         pages.clear();
         dropBitmaps();
-        renderer.shutdown();
+        renderer.shutdownNow();
         images.evictAll();
     }
 
@@ -310,6 +316,7 @@ public final class DocPageView extends View {
         float anchor = contentH > 0 ? (sy + viewH / 2f) / (contentH * zoom) : 0f;
         viewW = w;
         viewH = h;
+        tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 35), MemoryBudget.visibleKb(w, h, TILE, 2)));
         layoutPages();
         // Rotation keeps the middle in view; a toolbar hiding or showing (same width) keeps the
         // scroll, so the page moves with the toolbar instead of jumping.
@@ -372,6 +379,14 @@ public final class DocPageView extends View {
         drawScale = scale;
         int first = pageAt(sy / zoom);
         int last = pageAt((sy + viewH) / zoom);
+        if (first != visibleFirst || last != visibleLast) {
+            for (int i = Math.max(0, visibleFirst - 3); i <= visibleLast + 3 && i < pages.size(); i++) {
+                if (i >= first - 3 && i <= last + 3) continue;
+                pages.get(i).releaseLayout();
+                pageBitmaps.remove(i);
+                waitingForImages.remove(i);
+            }
+        }
         visibleFirst = first;
         visibleLast = last;
         boolean atFit = zoom <= 1.01f;
@@ -543,6 +558,7 @@ public final class DocPageView extends View {
             Tasks.main(() -> {
                 if (generation != tileGeneration || layout != l) return;
                 tileRequests.remove(key);
+                if (index < visibleFirst - 1 || index > visibleLast + 1) return;
                 if (missingImage[0] && arrivals != imageArrivals) {
                     // A picture arrived while drawing: draw the tile again with it.
                     invalidate();
@@ -560,7 +576,8 @@ public final class DocPageView extends View {
     private void requestRender(final int index) {
         if (rendering.contains(index) || pageBitmaps.get(index) != null) return;
         final PageLayout.Page page = pages.get(index);
-        final float scale = fit;
+        double pixels = (double) page.width * page.height;
+        final float scale = Math.min(fit, (float) Math.sqrt(pageBitmaps.maxSize() * 256.0 / Math.max(1, pixels)));
         final int w = Math.max(1, Math.round(page.width * scale));
         final int h = Math.max(1, Math.round(page.height * scale));
         final int generation = renderGeneration;
@@ -568,6 +585,12 @@ public final class DocPageView extends View {
         final int arrivals = imageArrivals;
         rendering.add(index);
         renderer.execute(() -> {
+            if (generation != renderGeneration || index < visibleFirst - 1 || index > visibleLast + 1) {
+                Tasks.main(() -> {
+                    if (generation == renderGeneration) rendering.remove(index);
+                });
+                return;
+            }
             Bitmap bmp;
             try {
                 bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
@@ -601,6 +624,10 @@ public final class DocPageView extends View {
             Tasks.main(() -> {
                 if (generation != renderGeneration || layout != l) return;
                 rendering.remove(index);
+                if (index < visibleFirst - 3 || index > visibleLast + 3) {
+                    page.releaseLayout();
+                    return;
+                }
                 if (missingImage[0] && arrivals != imageArrivals) {
                     // A picture arrived while drawing: draw the page again with it.
                     invalidate();
@@ -656,11 +683,11 @@ public final class DocPageView extends View {
     private final Path selectionPath = new Path();
 
     private static int firstChar(PageLayout.TextItem t) {
-        return t.layout.getLineStart(t.first);
+        return t.startOffset;
     }
 
     private static int endChar(PageLayout.TextItem t) {
-        return t.layout.getLineEnd(t.last);
+        return t.endOffset;
     }
 
     private void drawSelection(Canvas canvas, int page, int index, PageLayout.TextItem t) {
@@ -673,7 +700,7 @@ public final class DocPageView extends View {
         to = Math.min(to, endChar(t));
         if (to <= from) return;
         // Built line by line: Layout.getSelectionPath ignores justification at line ends.
-        android.text.Layout lay = t.layout;
+        android.text.Layout lay = t.layout();
         int l0 = lay.getLineForOffset(from), l1 = lay.getLineForOffset(to);
         if (l1 > l0 && to == lay.getLineStart(l1)) l1--;
         canvas.save();
@@ -691,14 +718,14 @@ public final class DocPageView extends View {
 
     /** True for the lines of a justified paragraph that are stretched to the full width. */
     private static boolean stretched(PageLayout.TextItem t, int line) {
-        android.text.Layout lay = t.layout;
+        android.text.Layout lay = t.layout();
         int end = lay.getLineEnd(line);
         return t.justified && line < lay.getLineCount() - 1 && lay.getText().charAt(end - 1) != '\n';
     }
 
     /** Right edge of a line's text; stretched lines reach the full width. */
     private static float lineRight(PageLayout.TextItem t, int line) {
-        return stretched(t, line) ? t.layout.getWidth() : t.layout.getLineRight(line);
+        return stretched(t, line) ? t.layout().getWidth() : t.layout().getLineRight(line);
     }
 
     /**
@@ -706,7 +733,7 @@ public final class DocPageView extends View {
      * justification adds, so it is spread over the line's spaces here, as the text is drawn.
      */
     private static float xOf(PageLayout.TextItem t, int line, int offset) {
-        android.text.Layout lay = t.layout;
+        android.text.Layout lay = t.layout();
         float x = lay.getPrimaryHorizontal(offset);
         if (!stretched(t, line)) return x;
         int start = lay.getLineStart(line), end = lay.getLineVisibleEnd(line);
@@ -726,7 +753,7 @@ public final class DocPageView extends View {
 
     /** Offset on a line nearest to x, using the justified positions of {@link #xOf}. */
     private static int offsetAt(PageLayout.TextItem t, int line, float x) {
-        android.text.Layout lay = t.layout;
+        android.text.Layout lay = t.layout();
         if (!stretched(t, line)) return lay.getOffsetForHorizontal(line, x);
         int best = lay.getLineStart(line);
         float bestDist = Float.MAX_VALUE;
@@ -756,7 +783,7 @@ public final class DocPageView extends View {
             if (!(it instanceof PageLayout.TextItem)) continue;
             PageLayout.TextItem t = (PageLayout.TextItem) it;
             float dy = uy < t.top ? t.top - uy : uy > t.bottom ? uy - t.bottom : 0;
-            float right = t.x + t.layout.getWidth();
+            float right = t.x + t.layout().getWidth();
             float dx = ux < t.x ? t.x - ux : ux > right ? ux - right : 0;
             float d = dy * 4 + dx;
             if (d < bestDist) {
@@ -766,8 +793,8 @@ public final class DocPageView extends View {
         }
         if (best < 0) return null;
         PageLayout.TextItem t = (PageLayout.TextItem) page.items.get(best);
-        float lineY = uy - t.top + t.layout.getLineTop(t.first);
-        int line = Math.max(t.first, Math.min(t.last, t.layout.getLineForVertical(Math.round(lineY))));
+        float lineY = uy - t.top + t.layout().getLineTop(t.first);
+        int line = Math.max(t.first, Math.min(t.last, t.layout().getLineForVertical(Math.round(lineY))));
         int off = offsetAt(t, line, ux - t.x);
         off = Math.max(firstChar(t), Math.min(endChar(t), off));
         return new Pos(pageIndex, best, off);
@@ -777,7 +804,7 @@ public final class DocPageView extends View {
         Pos p = hit(x, y);
         if (p == null) return;
         PageLayout.TextItem t = item(p);
-        CharSequence text = t.layout.getText();
+        CharSequence text = t.text;
         int s = p.offset, e = p.offset;
         while (s > firstChar(t) && Character.isLetterOrDigit(text.charAt(s - 1))) s--;
         while (e < endChar(t) && Character.isLetterOrDigit(text.charAt(e))) e++;
@@ -800,13 +827,13 @@ public final class DocPageView extends View {
         PageLayout.TextItem t = item(p);
         float left = (viewW * zoom - page.width * scale) / 2f - sx;
         float top = tops[p.page] * zoom - sy;
-        int line = t.layout.getLineForOffset(p.offset);
+        int line = t.layout().getLineForOffset(p.offset);
         // An offset at the very end of a line belongs visually to that line, not the next.
-        if (line > t.first && p.offset == t.layout.getLineStart(line) && p == selEnd) line--;
+        if (line > t.first && p.offset == t.layout().getLineStart(line) && p == selEnd) line--;
         line = Math.max(t.first, Math.min(t.last, line));
-        float ux = t.x + (p.offset == t.layout.getLineEnd(line) && p.offset > t.layout.getLineStart(line)
+        float ux = t.x + (p.offset == t.layout().getLineEnd(line) && p.offset > t.layout().getLineStart(line)
                 ? lineRight(t, line) : xOf(t, line, p.offset));
-        float uy = t.top + t.layout.getLineBottom(line) - t.layout.getLineTop(t.first);
+        float uy = t.top + t.layout().getLineBottom(line) - t.layout().getLineTop(t.first);
         return new float[]{left + ux * scale, top + uy * scale};
     }
 
@@ -886,7 +913,7 @@ public final class DocPageView extends View {
     /** Selected text; paragraphs split over pages are joined, separate items get a line break. */
     private String selectedText() {
         StringBuilder sb = new StringBuilder();
-        android.text.Layout prev = null;
+        CharSequence prev = null;
         for (int pi = selStart.page; pi <= selEnd.page; pi++) {
             List<PageLayout.Item> items = pages.get(pi).items;
             int from = pi == selStart.page ? selStart.item : 0;
@@ -897,9 +924,9 @@ public final class DocPageView extends View {
                 int s = pi == selStart.page && i == selStart.item ? selStart.offset : firstChar(t);
                 int e = pi == selEnd.page && i == selEnd.item ? selEnd.offset : endChar(t);
                 if (e <= s) continue;
-                if (sb.length() > 0 && t.layout != prev) sb.append('\n');
-                sb.append(t.layout.getText(), s, e);
-                prev = t.layout;
+                if (sb.length() > 0 && t.text != prev) sb.append('\n');
+                sb.append(t.text, s, e);
+                prev = t.text;
             }
         }
         // Spans hold the text; tab and line-break characters stay as they are.

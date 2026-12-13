@@ -90,10 +90,10 @@ public final class SheetView extends View {
         setBackgroundColor(Color.WHITE);
         // One screen pixel, like Excel's gridlines: thicker ones crowd out the text.
         line.setStrokeWidth(1f);
-        int tilesKb = MemoryBudget.kb(context, 16 * 1024, 8, 3f, 2);
+        int tilesKb = MemoryBudget.cacheKb(context, 40);
         tiles = newTileCache(tilesKb);
         oldTiles = newTileCache(tilesKb);
-        int imagesKb = MemoryBudget.kb(context, 16 * 1024, 8, 0, 2);
+        int imagesKb = MemoryBudget.cacheKb(context, 20);
         images = new LruCache<String, Bitmap>(imagesKb) {
             @Override
             protected int sizeOf(String key, Bitmap value) {
@@ -496,6 +496,9 @@ public final class SheetView extends View {
             oldTiles = tiles;
             oldZoom = tileZoom;
             tiles = spare;
+        int active = oldTiles.maxSize();
+        oldTiles.resize(tiles.maxSize());
+        tiles.resize(active);
         }
         pendingTiles.clear();
         tileZoom = zoom;
@@ -965,6 +968,7 @@ public final class SheetView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 40), MemoryBudget.visibleKb(w, h, TILE, 2)));
         clamp();
     }
 }

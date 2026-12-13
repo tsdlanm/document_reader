@@ -71,7 +71,7 @@ public final class DocxAdapter extends BaseAdapter {
         this.zip = zip;
         this.density = context.getResources().getDisplayMetrics().density;
         this.contentWidth = contentWidthPx;
-        int maxKb = MemoryBudget.kb(context, 24 * 1024, 8, 0, 4);
+        int maxKb = MemoryBudget.cacheKb(context, 40);
         images = new LruCache<String, Bitmap>(maxKb) {
             @Override
             protected int sizeOf(String key, Bitmap value) {
@@ -105,7 +105,14 @@ public final class DocxAdapter extends BaseAdapter {
         return textScale;
     }
 
+    private volatile boolean released;
+
     public void release() {
+        released = true;
+        trimMemory();
+    }
+
+    public void trimMemory() {
         images.evictAll();
     }
 
@@ -298,9 +305,10 @@ public final class DocxAdapter extends BaseAdapter {
         iv.setImageDrawable(null);
         final int targetW = w;
         Tasks.io().execute(() -> {
+            if (released) return;
             final Bitmap bmp = ZipImages.decode(zip, img.part, targetW);
             Tasks.main(() -> {
-                if (bmp == null) return;
+                if (released || bmp == null) return;
                 images.put(key, bmp);
                 if (key.equals(iv.getTag())) iv.setImageBitmap(bmp);
             });
