@@ -4,7 +4,6 @@ import android.Manifest;
 import android.app.ActionBar;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.UriPermission;
@@ -56,10 +55,12 @@ import com.tsdlanm.documentreader.xlsx.SheetData;
 import com.tsdlanm.documentreader.xlsx.SheetView;
 import com.tsdlanm.documentreader.xlsx.XlsxWorkbook;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -193,17 +194,25 @@ public final class ViewerActivity extends Activity {
 
     private static Loaded loadInBackground(Context ctx, Uri uri, String label, AtomicBoolean stop) {
         Loaded r = new Loaded();
-        ContentResolver cr = ctx.getContentResolver();
         try {
-            byte[] head = new byte[1024];
-            int n = FileSource.readHead(cr, uri, head);
-            r.type = DocumentType.sniff(head, n);
+            try (AssetFileDescriptor asset = FileSource.openAsset(ctx, uri);
+                 BufferedInputStream in = new BufferedInputStream(asset.createInputStream(), 1024)) {
+                r.type = FileSource.sniff(in);
+                if (r.type == DocumentType.ZIP) {
+                    File file = FileSource.readableFile(uri);
+                    r.zip = file != null ? new ZipFile(file) : FileSource.tryDirectZip(asset);
+                    if (r.zip == null) {
+                        r.temp = FileSource.copyToCache(ctx, in, asset.getLength(), stop);
+                        r.zip = new ZipFile(r.temp);
+                    }
+                } else if (r.type == DocumentType.PDF) {
+                    openPdf(ctx, uri, r, stop, asset, in);
+                }
+            }
             switch (r.type) {
                 case PDF:
-                    openPdf(ctx, uri, r, stop);
                     break;
                 case ZIP:
-                    openOffice(ctx, uri, r, stop);
                     if (DocxParser.isDocx(r.zip)) {
                         r.type = DocumentType.DOCX;
                         r.reader = DocxParser.open(r.zip, AndroidXml.INSTANCE);
@@ -257,26 +266,16 @@ public final class ViewerActivity extends Activity {
         }
     }
 
-    private static void openOffice(Context ctx, Uri uri, Loaded r, AtomicBoolean stop) throws IOException {
-        File file = FileSource.readableFile(uri);
-        if (file != null) {
-            r.zip = new ZipFile(file);
-            return;
-        }
-        try (AssetFileDescriptor asset = FileSource.openAsset(ctx, uri)) {
-            r.zip = FileSource.tryDirectZip(asset);
-            if (r.zip != null) return;
-            r.temp = FileSource.copyToCache(ctx, asset, stop);
-        }
-        r.zip = new ZipFile(r.temp);
-    }
-
-    private static void openPdf(Context ctx, Uri uri, Loaded r, AtomicBoolean stop) throws IOException {
+    private static void openPdf(Context ctx, Uri uri, Loaded r, AtomicBoolean stop,
+                                AssetFileDescriptor asset, InputStream in) throws IOException {
         ParcelFileDescriptor pfd = null;
-        try {
-            pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
-        } catch (FileNotFoundException | SecurityException e) {
-            // Fall through to the copy below.
+        long size = asset.getParcelFileDescriptor().getStatSize();
+        if (size >= 0 && asset.getStartOffset() == 0 && asset.getLength() == size) {
+            try {
+                pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
+            } catch (FileNotFoundException | SecurityException e) {
+                // The original stream remains available for copying.
+            }
         }
         if (pfd != null) {
             try {
@@ -291,9 +290,7 @@ public final class ViewerActivity extends Activity {
                 closeQuietly(pfd);
             }
         }
-        try (AssetFileDescriptor asset = FileSource.openAsset(ctx, uri)) {
-            r.temp = FileSource.copyToCache(ctx, asset, stop);
-        }
+        r.temp = FileSource.copyToCache(ctx, in, asset.getLength(), stop);
         ParcelFileDescriptor local = ParcelFileDescriptor.open(r.temp, ParcelFileDescriptor.MODE_READ_ONLY);
         try {
             r.pdf = PdfEngine.open(local);
@@ -442,7 +439,7 @@ public final class ViewerActivity extends Activity {
                     if (pfd == null) throw new IOException("Cannot open");
                     in = new FileInputStream(pfd.getFileDescriptor());
                 }
-                res = PdfAnnotations.read(in.getChannel(), pageCount, out);
+                res = PdfAnnotations.read(in.getChannel(), pageCount, out, cancelled);
                 if (res != null && res.flattened != null) {
                     flat = PdfEngine.open(ParcelFileDescriptor.open(res.flattened, ParcelFileDescriptor.MODE_READ_ONLY));
                     if (flat.pageCount != pageCount) {

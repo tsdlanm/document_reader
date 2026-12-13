@@ -1,11 +1,10 @@
 package com.tsdlanm.documentreader;
 
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
-import android.os.ParcelFileDescriptor;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 
 import com.tsdlanm.documentreader.util.DocumentLimits;
@@ -46,20 +45,19 @@ final class FileSource {
         return slash >= 0 ? last.substring(slash + 1) : last;
     }
 
-    static int readHead(ContentResolver cr, Uri uri, byte[] buf) throws IOException {
-        InputStream in = cr.openInputStream(uri);
-        if (in == null) throw new IOException("Cannot open");
-        try {
-            int total = 0;
-            while (total < buf.length) {
-                int n = in.read(buf, total, buf.length - total);
-                if (n < 0) break;
-                total += n;
-            }
-            return total;
-        } finally {
-            in.close();
+    /** Replay the sniffed bytes when a provider only supplies a one-shot stream. */
+    static DocumentType sniff(InputStream in) throws IOException {
+        byte[] head = new byte[1024];
+        in.mark(head.length);
+        int total = 0;
+        while (total < head.length) {
+            int n = in.read(head, total, head.length - total);
+            if (n < 0) break;
+            if (n == 0) throw new IOException("No progress reading document header");
+            total += n;
         }
+        in.reset();
+        return DocumentType.sniff(head, total);
     }
 
     static File readableFile(Uri uri) {
@@ -87,17 +85,15 @@ final class FileSource {
         }
     }
 
-    static File copyToCache(Context ctx, AssetFileDescriptor asset, AtomicBoolean cancelled)
+    static File copyToCache(Context ctx, InputStream in, long length, AtomicBoolean cancelled)
             throws IOException {
         File dir = new File(ctx.getCacheDir(), "open");
         if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("No cache dir");
         clearStaleCopies(dir);
-        long length = asset.getLength();
         File out = File.createTempFile("doc_", ".tmp", dir);
         boolean complete = false;
         try {
-            try (InputStream in = asset.createInputStream();
-                 OutputStream os = new FileOutputStream(out)) {
+            try (OutputStream os = new FileOutputStream(out)) {
                 new DocumentLimits.Storage(dir).copy(in, os, length, cancelled);
             }
             complete = true;

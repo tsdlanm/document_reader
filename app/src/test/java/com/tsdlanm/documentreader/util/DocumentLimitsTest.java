@@ -9,6 +9,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.InterruptedIOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -46,6 +47,44 @@ public class DocumentLimitsTest {
             space.require(example[1] * MIB);
             assertThrows(DocumentLimits.LowSpace.class, () -> space.require(example[1] * MIB + 1));
         }
+    }
+
+    @Test
+    public void multiGigabyteStreamUsesLongCountsAndBoundedBuffer() throws Exception {
+        final long size = 4L * 1024 * MIB;
+        InputStream in = new InputStream() {
+            private long remaining = size;
+
+            @Override
+            public int read() {
+                throw new AssertionError("Expected bulk reads");
+            }
+
+            @Override
+            public int read(byte[] bytes, int off, int length) {
+                if (remaining == 0) return -1;
+                assertEquals(65536, bytes.length);
+                int count = (int) Math.min(length, remaining);
+                remaining -= count;
+                return count;
+            }
+        };
+        class Counter extends OutputStream {
+            long written;
+
+            @Override
+            public void write(int b) {
+                throw new AssertionError("Expected bulk writes");
+            }
+
+            @Override
+            public void write(byte[] bytes, int off, int count) {
+                written += count;
+            }
+        }
+        Counter out = new Counter();
+        new DocumentLimits.Storage(storage(20480 * MIB)).copy(in, out, size, new AtomicBoolean());
+        assertEquals(size, out.written);
     }
 
     @Test

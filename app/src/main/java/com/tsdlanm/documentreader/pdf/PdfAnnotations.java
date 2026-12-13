@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Annotations, which {@link android.graphics.pdf.PdfRenderer} never draws: signature stamps and
@@ -76,6 +77,10 @@ public final class PdfAnnotations {
      * be read this way (damaged, encrypted, or counted differently): it is then shown as is.
      */
     public static Result read(FileChannel in, int pageCount, File out) {
+        return read(in, pageCount, out, new AtomicBoolean());
+    }
+
+    public static Result read(FileChannel in, int pageCount, File out, AtomicBoolean cancelled) {
         try {
             PdfFile f = new PdfFile(in);
             if (f.trailer.containsKey("Encrypt")) return null;
@@ -94,6 +99,7 @@ public final class PdfAnnotations {
             Map<Integer, Map<String, Object>> edits = new LinkedHashMap<>();
             Map<Integer, String> contents = new HashMap<>();
             for (int i = 0; i < pageCount; i++) {
+                if (cancelled.get()) return null;
                 Page p = pages.get(i);
                 if (p.dict == null) continue;
                 List<Object> annots = f.array(p.dict.get("Annots"));
@@ -116,7 +122,7 @@ public final class PdfAnnotations {
             }
             if (!edits.isEmpty()) {
                 try {
-                    write(in, f, pages, edits, contents, out);
+                    write(in, f, pages, edits, contents, out, cancelled);
                     r.flattened = out;
                 } catch (DocumentLimits.LowSpace e) {
                     // Keep links usable even if the optional annotated copy does not fit.
@@ -346,7 +352,7 @@ public final class PdfAnnotations {
     }
 
     private static void write(FileChannel in, PdfFile f, List<Page> pages, Map<Integer, Map<String, Object>> edits,
-                              Map<Integer, String> contents, File out) throws IOException {
+                              Map<Integer, String> contents, File out, AtomicBoolean cancelled) throws IOException {
         FileOutputStream os = new FileOutputStream(out);
         try {
             FileChannel oc = os.getChannel();
@@ -356,6 +362,7 @@ public final class PdfAnnotations {
             DocumentLimits.Storage space = new DocumentLimits.Storage(directory);
             space.require(size);
             for (long done = 0; done < size; ) {
+                if (cancelled.get()) throw new java.io.InterruptedIOException();
                 long chunk = Math.min(1024 * 1024, size - done);
                 space.require(chunk);
                 long n = in.transferTo(done, chunk, oc);
