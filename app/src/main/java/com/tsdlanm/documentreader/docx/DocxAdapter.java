@@ -306,7 +306,7 @@ public final class DocxAdapter extends BaseAdapter {
         final int targetW = w;
         Tasks.io().execute(() -> {
             if (released) return;
-            final Bitmap bmp = ZipImages.decode(zip, img.part, targetW);
+            final Bitmap bmp = ZipImages.decode(zip, img.part, targetW, images.maxSize());
             Tasks.main(() -> {
                 if (released || bmp == null) return;
                 images.put(key, bmp);

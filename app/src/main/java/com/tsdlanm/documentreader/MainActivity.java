@@ -49,6 +49,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        FileSource.onStartup(this);
         // Start fetching the Office-compatible fonts before a document is opened.
         com.tsdlanm.documentreader.docx.FontMatch.prefetch(this);
         float d = getResources().getDisplayMetrics().density;

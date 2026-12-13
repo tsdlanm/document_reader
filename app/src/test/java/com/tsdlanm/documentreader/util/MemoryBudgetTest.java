@@ -6,6 +6,17 @@ import static org.junit.Assert.assertEquals;
 
 public class MemoryBudgetTest {
     @Test
+    public void decodedPicturesFitAlongsideOtherVisibleImages() {
+        int limit = ZipImages.pixelLimit(2457);
+        for (int[] dims : new int[][]{{1200, 1600}, {7, 1000000}, {4097, 4095}}) {
+            int sample = ZipImages.sampleSize(dims[0], dims[1], 2048, limit);
+            long pixels = ((dims[0] + sample - 1) / sample) * (long) ((dims[1] + sample - 1) / sample);
+            org.junit.Assert.assertTrue(pixels * 4 <= 2457 * 1024 / 4);
+        }
+        assertEquals(1, ZipImages.sampleSize(100, 100, 100, limit));
+    }
+
+    @Test
     public void capsBitmapSharesByDeviceAndHeap() {
         assertEquals(12 * 1024, MemoryBudget.totalKb(1024, 128 * 1024, false));
         assertEquals(24 * 1024, MemoryBudget.totalKb(2048, 128 * 1024, false));

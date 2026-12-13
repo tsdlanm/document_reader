@@ -8,6 +8,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 
 import com.tsdlanm.documentreader.util.DocumentLimits;
+import com.tsdlanm.documentreader.util.Tasks;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -89,7 +90,7 @@ final class FileSource {
             throws IOException {
         File dir = new File(ctx.getCacheDir(), "open");
         if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("No cache dir");
-        clearStaleCopies(dir);
+        session.cleanOnce(dir);
         File out = File.createTempFile("doc_", ".tmp", dir);
         boolean complete = false;
         try {
@@ -104,17 +105,39 @@ final class FileSource {
         }
     }
 
-    /** Removes copies left behind by earlier sessions (e.g. after a crash). */
-    private static void clearStaleCopies(File dir) {
-        // A second viewer may still be writing or reading a recent copy.
-        long cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000;
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        for (File f : files) {
-            if (f.lastModified() < cutoff) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+    private static final Session session = new Session();
+
+    static void onStartup(Context context) {
+        Context app = context.getApplicationContext();
+        Tasks.io().execute(() -> session.cleanOnce(new File(app.getCacheDir(), "open")));
+    }
+
+    static File annotationCopy(Context context) throws IOException {
+        File dir = new File(context.getCacheDir(), "open");
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("No cache dir");
+        session.cleanOnce(dir);
+        return File.createTempFile("flat_", ".pdf", dir);
+    }
+
+    /** Both activities and both copy paths share a single process. Every writer waits for
+     * the first sweep before creating its file. Later viewers never sweep live copies. */
+    static final class Session {
+        private boolean cleaned;
+
+        synchronized void cleanOnce(File dir) {
+            if (cleaned) return;
+            File[] files = dir.listFiles();
+            if (files == null && dir.exists()) return;
+            if (files != null) {
+                for (File f : files) {
+                    String name = f.getName();
+                    if ((name.startsWith("doc_") || name.startsWith("flat_")) && f.isFile()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
             }
+            cleaned = true;
         }
     }
 }

@@ -66,6 +66,8 @@ public final class PageLayout {
 
     public static final class Page {
         public final float width, height;
+        /** Approximate reading-list position of the first block on this page. */
+        public int readingStart;
         final List<Item> items = new ArrayList<>();
         final Sec sec;
         final boolean firstOfSection;
@@ -2518,6 +2520,8 @@ public final class PageLayout {
         /** Pages already handed to {@link #progress}. */
         int published;
 
+        private int readingStart;
+
         BodyFlow(PageLayout l, Progress progress) {
             this.l = l;
             this.progress = progress;
@@ -2548,6 +2552,7 @@ public final class PageLayout {
                 Sec sc = new Sec(s);
                 inherit(sc, previous);
                 flowSection(sc, blocks.subList(start, i));
+                if (i > start) readingStart += DocModel.readingRows(blocks.get(i - 1));
                 previous = sc;
                 start = i + 1;
             }
@@ -2592,6 +2597,7 @@ public final class PageLayout {
             float pendingY = 0;
             for (int i = 0; i < blocks.size(); i++) {
                 if (l.cancelled) throw new java.util.concurrent.CancellationException();
+                if (i > 0) readingStart += DocModel.readingRows(blocks.get(i - 1));
                 Block b = blocks.get(i);
                 if (b instanceof Table && pending == null) {
                     Table t = (Table) b;
@@ -2833,6 +2839,7 @@ public final class PageLayout {
                     : lastNumber + 1;
             lastNumber = number;
             page = new Page(sc, firstOfSection, Numbering.format(number, sc.section.pageNumberFormat));
+            page.readingStart = readingStart;
             page.pageNo = number;
             bands.clear();
             wraps.clear();

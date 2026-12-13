@@ -68,6 +68,7 @@ public final class DocPageView extends View {
     private final ScaleGestureDetector scaleGestures;
     private final LruCache<String, Bitmap> images;
     private final Set<String> loading = new HashSet<>();
+    private final Set<String> failedImages = new HashSet<>();
 
     private PageLayout layout;
     /** Pages laid out so far; only touched on the UI thread. */
@@ -1043,13 +1044,14 @@ public final class DocPageView extends View {
         final ZipFile z = zip;
         if (b != null || z == null) return b;
         synchronized (loading) {
-            if (!loading.add(key)) return null;
+            if (failedImages.contains(key) || !loading.add(key)) return null;
         }
         Tasks.io().execute(() -> {
-            final Bitmap bmp = ZipImages.decode(z, item.part, targetW);
+            final Bitmap bmp = ZipImages.decode(z, item.part, targetW, images.maxSize());
             Tasks.main(() -> {
                 synchronized (loading) {
                     loading.remove(key);
+                    if (bmp == null) failedImages.add(key);
                 }
                 if (bmp == null || layout == null) return;
                 images.put(key, bmp);

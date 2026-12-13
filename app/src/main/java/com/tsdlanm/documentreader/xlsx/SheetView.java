@@ -748,7 +748,7 @@ public final class SheetView extends View {
         final ZipFile z = zip;
         if (b != null || z == null || failed.contains(key) || !loading.add(key)) return b;
         Tasks.io().execute(() -> {
-            final Bitmap bmp = ZipImages.decode(z, part, targetW);
+            final Bitmap bmp = ZipImages.decode(z, part, targetW, images.maxSize());
             post(() -> {
                 loading.remove(key);
                 if (bmp == null) {

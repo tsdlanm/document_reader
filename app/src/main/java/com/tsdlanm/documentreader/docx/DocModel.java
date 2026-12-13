@@ -17,6 +17,16 @@ public final class DocModel {
     public abstract static class Block {
     }
 
+    /** Rows contributed by one source block in the reflowed reading list. */
+    public static int readingRows(Block b) {
+        if (b instanceof Image) {
+            Image image = (Image) b;
+            return (image.part == null ? 0 : 1) + image.beside.size();
+        }
+        if (b instanceof TextBox) return ((TextBox) b).blocks.size();
+        return b instanceof Paragraph || b instanceof Table ? 1 : 0;
+    }
+
     public static final int ALIGN_START = 0;
     public static final int ALIGN_CENTER = 1;
     public static final int ALIGN_END = 2;

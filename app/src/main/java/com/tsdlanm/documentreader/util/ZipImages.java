@@ -12,14 +12,31 @@ public final class ZipImages {
     private ZipImages() {
     }
 
+    // Leave room for several visible images. Assume four bytes per pixel even for JPEG.
+    static int pixelLimit(int cacheKb) {
+        return Math.max(1, Math.min(2_500_000, cacheKb * 64));
+    }
+
+    static int sampleSize(int width, int height, int targetW, int maxPixels) {
+        int sample = 1;
+        while (sample < (1 << 30)) {
+            long w = (width + (long) sample - 1) / sample;
+            long h = (height + (long) sample - 1) / sample;
+            if (w * h <= maxPixels && width / sample / 2 < Math.max(1, targetW)) break;
+            sample *= 2;
+        }
+        return sample;
+    }
+
     /** Returns null for missing, unsupported or corrupt images. EMF and WMF are drawn. */
-    public static Bitmap decode(ZipFile zip, String part, int targetW) {
+    public static Bitmap decode(ZipFile zip, String part, int targetW, int cacheKb) {
+        int limit = pixelLimit(cacheKb);
         try {
             ZipEntry e = zip.getEntry(part);
             if (e == null || e.getSize() > 30L * 1024 * 1024) return null;
             String lower = part.toLowerCase(java.util.Locale.ROOT);
             if (lower.endsWith(".emf") || lower.endsWith(".wmf") || lower.endsWith(".emz") || lower.endsWith(".wmz")) {
-                return metafile(zip, e, lower.endsWith("z"), targetW);
+                return metafile(zip, e, lower.endsWith("z"), targetW, limit);
             }
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
@@ -30,10 +47,7 @@ public final class ZipImages {
                 in.close();
             }
             if (o.outWidth <= 0 || o.outHeight <= 0) return null;
-            int sample = 1;
-            while (o.outWidth / (sample * 2) >= targetW) sample *= 2;
-            // Also keep tall images within a sane pixel budget.
-            while ((long) (o.outWidth / sample) * (o.outHeight / sample) > 2_500_000L) sample *= 2;
+            int sample = sampleSize(o.outWidth, o.outHeight, targetW, limit);
             BitmapFactory.Options d = new BitmapFactory.Options();
             d.inSampleSize = sample;
             // Half the memory for photos; pictures that may be see-through (PNG watermarks, logos)
@@ -42,7 +56,12 @@ public final class ZipImages {
             if (mime != null && mime.contains("jpeg")) d.inPreferredConfig = Bitmap.Config.RGB_565;
             in = zip.getInputStream(e);
             try {
-                return BitmapFactory.decodeStream(in, null, d);
+                Bitmap decoded = BitmapFactory.decodeStream(in, null, d);
+                if (decoded != null && decoded.getByteCount() > cacheKb * 1024L) {
+                    decoded.recycle();
+                    return null;
+                }
+                return decoded;
             } finally {
                 in.close();
             }
@@ -52,7 +71,7 @@ public final class ZipImages {
     }
 
     /** A Windows metafile, read whole (they are small) and drawn by {@link Metafile}. */
-    private static Bitmap metafile(ZipFile zip, ZipEntry e, boolean gzipped, int targetW) throws java.io.IOException {
+    private static Bitmap metafile(ZipFile zip, ZipEntry e, boolean gzipped, int targetW, int limit) throws java.io.IOException {
         InputStream in = zip.getInputStream(e);
         try {
             if (gzipped) in = new java.util.zip.GZIPInputStream(in);
@@ -64,7 +83,7 @@ public final class ZipImages {
                 out.write(buf, 0, n);
                 if (out.size() > 30 * 1024 * 1024) return null;
             }
-            return Metafile.render(out.toByteArray(), targetW);
+            return Metafile.render(out.toByteArray(), targetW, limit);
         } finally {
             in.close();
         }

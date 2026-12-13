@@ -32,6 +32,27 @@ public class DocxParserTest {
     }
 
     @Test
+    public void readingRowsStayStableAcrossBatchBoundaries() throws Exception {
+        try (ZipFile zip = TestFiles.zip("sample.docx");
+             DocxParser reader = DocxParser.open(zip, TestFiles.XML)) {
+            int read = 0, expected = 0;
+            for (Block b : DocxParser.parse(zip, TestFiles.XML).blocks) {
+                if (b instanceof Image) {
+                    Image image = (Image) b;
+                    if (image.part != null) expected++;
+                    expected += image.beside.size();
+                } else if (b instanceof DocModel.TextBox) expected += ((DocModel.TextBox) b).blocks.size();
+                else if (b instanceof Paragraph || b instanceof Table) expected++;
+            }
+            while (reader.hasMore()) {
+                for (Block b : reader.next(2).blocks) read += DocModel.readingRows(b);
+            }
+            assertTrue(read > 0);
+            assertEquals(expected, read);
+        }
+    }
+
+    @Test
     public void resumeBodyPreservesNumberingOrderAndFinalSection() throws Exception {
         try (ZipFile zip = TestFiles.zip("sample.docx");
              DocxParser reader = DocxParser.open(zip, TestFiles.XML)) {
