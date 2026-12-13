@@ -231,9 +231,8 @@ public final class ViewerActivity extends Activity {
                     ZipParts.Load xml = new ZipParts.Load(AndroidXml.INSTANCE, stop);
                     if (DocxParser.isDocx(r.zip)) {
                         r.type = DocumentType.DOCX;
-                        r.reader = DocxParser.open(r.zip, xml);
-                        r.batchSize = MemoryBudget.low(ctx) ? 160 : 480;
-                        readFirstBatch(r);
+                        r.doc = DocxParser.readForPages(r.zip, xml, MemoryBudget.low(ctx) ? 160 : 480);
+                        if (!r.doc.blocks.isEmpty()) r.pages = PageLayout.create(r.doc);
                     } else if (PptxParser.isPptx(r.zip)) {
                         r.type = DocumentType.PPTX;
                         r.reader = PptxParser.open(r.zip, xml, ctx.getString(R.string.chart));
@@ -283,8 +282,7 @@ public final class ViewerActivity extends Activity {
             r.reader.close();
             r.reader = null;
         }
-        // Word's final section governs page dimensions. Slides have independent page sizes.
-        if (!r.doc.blocks.isEmpty() && (r.reader == null || r.type == DocumentType.PPTX)) {
+        if (!r.doc.blocks.isEmpty()) {
             r.pages = PageLayout.create(r.doc);
         }
     }
@@ -625,21 +623,21 @@ public final class ViewerActivity extends Activity {
             showMessage(getString(R.string.empty_document));
             return;
         }
-        if (r.pages != null && !r.position.readingMode) {
-            showDocPages();
-        } else {
-            // An older page-only bookmark has no block anchor. Resolve it once in batches.
-            boolean legacyPage = r.type == DocumentType.DOCX && !r.position.readingMode && resumeIndex > 0;
-            if (legacyPage) {
-                pendingPage = resumeIndex;
+        if (r.type == DocumentType.DOCX) {
+            // Migrate old reading-list bookmarks to pages without displaying the list.
+            if (r.position.readingMode) {
+                pendingReadingRow = resumeIndex;
                 resumeIndex = 0;
             }
+            showDocPages();
+        } else if (r.pages != null && !r.position.readingMode) {
+            showDocPages();
+        } else {
             showDocList();
-            if (legacyPage) toggleDocMode();
         }
     }
 
-    private int resumeIndex, pendingPage;
+    private int resumeIndex;
     private int pendingReadingRow = -1;
     private boolean readingMore, finishForPages, finishForJump;
 
@@ -700,7 +698,7 @@ public final class ViewerActivity extends Activity {
                 Tasks.main(() -> {
                     if (destroyed) return;
                     readingMore = finishForPages = finishForJump = false;
-                    pendingPage = resumeIndex = 0;
+                    resumeIndex = 0;
                     progress.setVisibility(View.GONE);
                     Toast.makeText(this, messageId, Toast.LENGTH_LONG).show();
                     ActionBar bar = getActionBar();
@@ -803,9 +801,24 @@ public final class ViewerActivity extends Activity {
                     requestNearEnd();
                 });
             } catch (RuntimeException | OutOfMemoryError e) {
-                // Page layout failed: fall back to the flowing reading mode.
+                // Keep any finished Word pages. Never switch modes implicitly for a DOCX.
                 Tasks.main(() -> {
                     if (destroyed || loaded == null || loaded.pages != l) return;
+                    if (loaded.type == DocumentType.DOCX) {
+                        layoutDone = true;
+                        progress.setVisibility(View.GONE);
+                        if (laidOut.isEmpty()) {
+                            int error = e instanceof OutOfMemoryError ? R.string.error_too_large : R.string.error_open;
+                            showMessage(getString(error));
+                        } else {
+                            restoreDocumentPosition();
+                            ActionBar bar = getActionBar();
+                            if (bar != null) bar.setSubtitle(R.string.partial_document);
+                            Toast.makeText(this, R.string.partial_document, Toast.LENGTH_LONG).show();
+                        }
+                        invalidateOptionsMenu();
+                        return;
+                    }
                     if (docPages != null) toggleDocMode();
                     loaded.pages = null;
                     pendingReadingRow = -1;
@@ -829,7 +842,7 @@ public final class ViewerActivity extends Activity {
 
     /** Switches between print layout and the flowing reading mode. */
     private void toggleDocMode() {
-        if (docList != null && (readingMore || (loaded.type == DocumentType.DOCX && loaded.reader != null))) {
+        if (docList != null && readingMore) {
             finishForPages = true;
             progress.setVisibility(View.VISIBLE);
             progress.bringToFront();
@@ -849,12 +862,7 @@ public final class ViewerActivity extends Activity {
             showDocList();
         } else if (loaded.pages != null) {
             if (loaded.type == DocumentType.DOCX) {
-                if (pendingPage > 0) {
-                    resumeIndex = pendingPage;
-                    pendingPage = 0;
-                } else {
-                    pendingReadingRow = Math.max(0, docList.getFirstVisiblePosition());
-                }
+                pendingReadingRow = Math.max(0, docList.getFirstVisiblePosition());
             }
             root.removeView(docList);
             if (docAdapter != null) docAdapter.release();
@@ -1444,17 +1452,11 @@ public final class ViewerActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        if (loaded == null || loaded.error != 0 || resumeIndex > 0 || pendingPage > 0 || pendingReadingRow >= 0) return;
+        if (loaded == null || loaded.error != 0 || resumeIndex > 0 || pendingReadingRow >= 0) return;
         RecentFiles.Position position;
         if (pdfView != null) position = new RecentFiles.Position(false, pdfView.getCurrentPage(), 0, 0);
         else if (docPages != null && docPages.getPageCount() > 0) {
-            int page = docPages.getCurrentPage();
-            // A long Word file needs its last section for print layout. Resume in reading
-            // mode at the first block on this page without parsing the rest on startup.
-            if (loaded.type == DocumentType.DOCX && loaded.doc.blocks.size() > loaded.batchSize
-                    && page < laidOut.size()) {
-                position = new RecentFiles.Position(true, laidOut.get(page).readingStart, 0, 0);
-            } else position = new RecentFiles.Position(false, page, 0, 0);
+            position = new RecentFiles.Position(false, docPages.getCurrentPage(), 0, 0);
         } else if (docList != null) {
             position = new RecentFiles.Position(true, docList.getFirstVisiblePosition(), 0, 0);
         } else if (sheetData != null) {

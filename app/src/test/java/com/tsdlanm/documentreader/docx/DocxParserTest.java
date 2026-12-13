@@ -32,6 +32,25 @@ public class DocxParserTest {
     }
 
     @Test
+    public void pageModeConsumesTheLastSectionEvenWithTinyBatches() throws Exception {
+        try (ZipFile zip = TestFiles.zip("sample.docx")) {
+            DocModel.Document expected = DocxParser.parse(zip, TestFiles.XML);
+            DocModel.Document actual = DocxParser.readForPages(zip, TestFiles.XML, 1);
+            assertTrue(actual.blocks.size() > 1);
+            assertEquals(expected.blocks.size(), actual.blocks.size());
+            assertEquals(expected.lastSection.pageWidth, actual.lastSection.pageWidth);
+            assertEquals(expected.lastSection.pageHeight, actual.lastSection.pageHeight);
+            assertEquals(expected.evenAndOddHeaders, actual.evenAndOddHeaders);
+            List<Paragraph> a = paragraphs(actual), b = paragraphs(expected);
+            assertEquals(b.size(), a.size());
+            for (int i = 0; i < a.size(); i++) {
+                assertEquals(b.get(i).plainText(), a.get(i).plainText());
+                assertEquals(b.get(i).listPrefix, a.get(i).listPrefix);
+            }
+        }
+    }
+
+    @Test
     public void readingRowsStayStableAcrossBatchBoundaries() throws Exception {
         try (ZipFile zip = TestFiles.zip("sample.docx");
              DocxParser reader = DocxParser.open(zip, TestFiles.XML)) {

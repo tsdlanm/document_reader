@@ -15,6 +15,7 @@ import com.tsdlanm.documentreader.docx.DocModel.Run;
 import com.tsdlanm.documentreader.docx.DocModel.Section;
 import com.tsdlanm.documentreader.docx.DocModel.SectionBreak;
 import com.tsdlanm.documentreader.docx.DocModel.Table;
+import com.tsdlanm.documentreader.util.DocumentLimits;
 import com.tsdlanm.documentreader.util.XmlFactory;
 import com.tsdlanm.documentreader.util.SymbolFonts;
 import com.tsdlanm.documentreader.util.XmlUtil;
@@ -191,6 +192,21 @@ public final class DocxParser implements DocModel.Reader {
     public static Document parse(ZipFile zip, XmlFactory xml) throws IOException, XmlPullParserException {
         try (DocxParser reader = open(zip, xml)) {
             return reader.next(Integer.MAX_VALUE);
+        }
+    }
+
+    /** Word's final section sets the page size. Read to it on the loading worker
+     * before paginating, retaining one parser for list numbering and section state. */
+    public static Document readForPages(ZipFile zip, XmlFactory xml, int batchSize)
+            throws IOException, XmlPullParserException {
+        try (DocxParser reader = open(zip, xml)) {
+            Document doc = reader.next(batchSize);
+            while (reader.hasMore()) {
+                if (xml.cancelled()) throw new java.io.InterruptedIOException();
+                DocumentLimits.checkHeap();
+                doc.append(reader.next(batchSize), false);
+            }
+            return doc;
         }
     }
 
