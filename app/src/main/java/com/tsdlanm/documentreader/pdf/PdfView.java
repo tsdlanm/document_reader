@@ -290,6 +290,10 @@ public final class PdfView extends View {
         return engine == null ? 0 : engine.pageCount;
     }
 
+    public int getCurrentPage() {
+        return Math.max(0, currentPage);
+    }
+
     public void goToPage(int index) {
         if (engine == null || index < 0 || index >= tops.length) return;
         scroller.forceFinished(true);

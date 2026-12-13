@@ -774,6 +774,22 @@ public final class SheetView extends View {
         invalidate();
     }
 
+    public int firstVisibleRow() {
+        return Math.max(0, find(rowY, sy / zoom + rowY[frozenRows]));
+    }
+
+    public int firstVisibleColumn() {
+        return Math.max(0, find(colX, sx / zoom + colX[frozenCols]));
+    }
+
+    public void restoreCell(int row, int column) {
+        if (data == null || data.isEmpty()) return;
+        sx = (colX[Math.min(column, data.colCount - 1)] - colX[frozenCols]) * zoom;
+        sy = (rowY[Math.min(row, data.rowCount - 1)] - rowY[frozenRows]) * zoom;
+        clamp();
+        invalidate();
+    }
+
     /** Scrolls so that the cell is on screen, centred only when it is not already. */
     public void showCell(int row, int col) {
         if (data == null || row >= rowY.length - 1 || col >= colX.length - 1) return;

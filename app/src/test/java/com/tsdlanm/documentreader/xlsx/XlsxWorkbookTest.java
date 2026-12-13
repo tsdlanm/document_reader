@@ -12,7 +12,13 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.util.zip.ZipFile;
 
 public class XlsxWorkbookTest {
@@ -86,6 +92,56 @@ public class XlsxWorkbookTest {
             XlsxWorkbook wb = XlsxWorkbook.open(zip, TestFiles.XML);
             SheetData s = wb.loadSheet(0, 3);
             assertTrue(s.truncated);
+        }
+    }
+
+    private static void put(ZipOutputStream zip, String name, String xml) throws Exception {
+        zip.putNextEntry(new ZipEntry("xl/" + name));
+        zip.write(xml.getBytes(StandardCharsets.UTF_8));
+        zip.closeEntry();
+    }
+
+    @Test
+    public void sparseSharedTextAndFilteringSurviveCancelledSheetChanges() throws Exception {
+        File file = File.createTempFile("sparse", ".xlsx");
+        try {
+            try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(file))) {
+                put(out, "workbook.xml", "<workbook><sheets><sheet id='a'/></sheets></workbook>");
+                put(out, "_rels/workbook.xml.rels", "<Relationships><Relationship Id='a' Type='r/worksheet'"
+                        + " Target='sheet.xml'/></Relationships>");
+                put(out, "sharedStrings.xml", "<sst><si><t>First</t></si><si><t>Unused</t></si>"
+                        + "<si><r><rPr><b/></rPr><t>Last</t></r></si></sst>");
+                put(out, "sheet.xml", "<worksheet><sheetData>"
+                        + "<row r='1'><c r='A1' t='s'><v>2</v></c></row>"
+                        + "<row r='2'><c r='A2' t='s'><v>0</v></c></row>"
+                        + "<row r='3'><c r='A3' t='s'><v>2</v></c></row>"
+                        + "<row r='4'><c r='A4'><v>5</v></c></row>"
+                        + "</sheetData><autoFilter ref='A1:A4'/></worksheet>");
+            }
+            try (ZipFile zip = new ZipFile(file)) {
+                XlsxWorkbook book = XlsxWorkbook.open(zip, TestFiles.XML);
+                AtomicBoolean stop = new AtomicBoolean(true);
+                org.junit.Assert.assertThrows(java.io.InterruptedIOException.class, () -> book.loadSheet(0, 3, stop));
+                stop.set(false);
+                for (int n = 0; n < 2; n++) {
+                    SheetData data = book.loadSheet(0, 3, stop);
+                    assertEquals(3, data.rowCount);
+                    assertTrue(data.truncated);
+                    assertEquals("Last", data.text(0, 0));
+                    assertTrue(data.style(0, 0).bold);
+                    assertEquals("First", data.text(1, 0));
+                    assertEquals("Last", data.text(2, 0));
+                    assertEquals(2, data.filterValues(0).size());
+                    float[] filtered = data.filteredHeights(java.util.Collections.singletonMap(0,
+                            java.util.Collections.singleton("Last")), stop);
+                    assertEquals(0f, filtered[1], 0f);
+                    assertTrue(data.rowHeights[1] > 0);
+                    assertTrue(filtered[2] > 0);
+                    assertNull(data.filterValues(0, new AtomicBoolean(true)));
+                }
+            }
+        } finally {
+            file.delete();
         }
     }
 

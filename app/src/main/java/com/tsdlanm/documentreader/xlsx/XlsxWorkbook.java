@@ -8,6 +8,10 @@ import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -35,15 +39,10 @@ public final class XlsxWorkbook {
     private XmlFactory xml;
     private boolean date1904;
     private String sharedStringsPart, stylesPart, themePart;
-    private String[] sharedStrings;
     private CellStyle[] styles;
     private int[] theme;
-    /** Font of each shared string written as rich text (from its first run), or null. */
-    private Font[] richFonts;
     /** Cell styles with a rich-text font applied, keyed by base style and font. */
     private final Map<String, Integer> richStyles = new HashMap<>();
-    /** The same, keyed by base style and shared string, so each cell's lookup is cheap. */
-    private final Map<Long, Integer> richByString = new HashMap<>();
     private final List<CellStyle> styleList = new ArrayList<>();
 
     private XlsxWorkbook(ZipFile zip, XmlFactory xml) {
@@ -107,15 +106,20 @@ public final class XlsxWorkbook {
      * Loads one sheet. {@code maxCells} caps memory use; cells beyond it are dropped and the result
      * is marked truncated.
      */
-    public synchronized SheetData loadSheet(int index, long maxCells) throws IOException, XmlPullParserException {
+    public SheetData loadSheet(int index, long maxCells) throws IOException, XmlPullParserException {
+        return loadSheet(index, maxCells, new AtomicBoolean());
+    }
+
+    public synchronized SheetData loadSheet(int index, long maxCells, AtomicBoolean stop)
+            throws IOException, XmlPullParserException {
+        if (stop.get() || factory.cancelled()) throw new InterruptedIOException();
         // Each selection has its own budget, including repeated visits to the same sheet.
-        xml = new ZipParts.Load(factory);
+        xml = new ZipParts.Load(factory, stop);
         // Styles first: rich-text runs in the shared strings use the theme colours.
         if (styles == null) {
             styles = readStyles();
             styleList.addAll(java.util.Arrays.asList(styles));
         }
-        if (sharedStrings == null) sharedStrings = readSharedStrings();
         Sheet sheet = sheets.get(index);
         ZipParts.Part part = ZipParts.open(zip, sheet.part, xml);
         if (part == null) throw new IOException("Missing sheet");
@@ -258,51 +262,116 @@ public final class XlsxWorkbook {
 
     // --------------------------------------------------------- shared strings
 
-    private String[] readSharedStrings() throws IOException, XmlPullParserException {
-        ZipParts.Part part = ZipParts.open(zip, sharedStringsPart, xml);
-        if (part == null) return new String[0];
-        List<String> out = new ArrayList<>();
-        List<Font> fonts = new ArrayList<>();
-        boolean anyRich = false;
-        try {
-            XmlPullParser p = part.parser;
-            StringBuilder sb = new StringBuilder();
-            Font first = null;
-            int runs = 0;
-            boolean inFirstRun = false;
-            int e;
-            while ((e = p.next()) != XmlPullParser.END_DOCUMENT) {
-                if (e == XmlPullParser.START_TAG) {
-                    String n = p.getName();
-                    if ("si".equals(n)) {
-                        sb.setLength(0);
-                        first = null;
-                        runs = 0;
-                    } else if ("r".equals(n)) {
-                        inFirstRun = runs++ == 0;
-                    } else if ("rPh".equals(n) || "phoneticPr".equals(n)) {
-                        XmlUtil.skip(p);
-                    } else if ("rPr".equals(n)) {
-                        // Rich text: one font per cell is drawn, the first run's; a first run
-                        // without its own font keeps the cell style's.
-                        if (inFirstRun) first = readFont(p, theme != null ? theme : new int[0]);
-                        else XmlUtil.skip(p);
-                    } else if ("t".equals(n)) {
-                        sb.append(XmlUtil.text(p));
-                    }
-                } else if (e == XmlPullParser.END_TAG && "r".equals(p.getName())) {
-                    inFirstRun = false;
-                } else if (e == XmlPullParser.END_TAG && "si".equals(p.getName())) {
-                    out.add(sb.toString());
-                    fonts.add(first);
-                    if (first != null) anyRich = true;
-                }
-            }
-        } finally {
-            part.close();
+    private static final class SharedText {
+        final String text;
+        final Font font;
+
+        SharedText(String text, Font font) {
+            this.text = text;
+            this.font = font;
         }
-        richFonts = anyRich ? fonts.toArray(new Font[0]) : null;
-        return out.toArray(new String[0]);
+    }
+
+    // Retain only short, recently used values across sheet changes.
+    private final Map<Integer, SharedText> strings = new LinkedHashMap<Integer, SharedText>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Integer, SharedText> eldest) {
+            return size() > 512;
+        }
+    };
+
+    /** Index only the retained cells. Sparse IDs never determine the size of an array. */
+    private void resolveSharedStrings(List<SheetData.Row> rows) throws IOException, XmlPullParserException {
+        int count = 0;
+        for (SheetData.Row row : rows) {
+            for (int j = 0; j < row.size; j++) if (row.kinds[j] == SheetData.SHARED) count++;
+        }
+        if (count == 0) return;
+        int[] ids = new int[count];
+        int pos = 0;
+        for (SheetData.Row row : rows) {
+            if (xml.cancelled()) throw new InterruptedIOException();
+            for (int j = 0; j < row.size; j++) {
+                if (row.kinds[j] == SheetData.SHARED) ids[pos++] = (int) row.nums[j];
+            }
+        }
+        Arrays.sort(ids);
+        int unique = 0;
+        for (int id : ids) if (unique == 0 || ids[unique - 1] != id) ids[unique++] = id;
+        SharedText[] values = new SharedText[unique];
+        int lastMissing = -1;
+        for (int i = 0; i < unique; i++) {
+            values[i] = strings.get(ids[i]);
+            if (values[i] == null) lastMissing = i;
+        }
+        if (lastMissing >= 0) readSharedStrings(ids, values, lastMissing);
+        for (SheetData.Row row : rows) {
+            if (xml.cancelled()) throw new InterruptedIOException();
+            boolean numeric = false;
+            for (int j = 0; j < row.size; j++) {
+                if (row.kinds[j] == SheetData.NUMBER) numeric = true;
+                if (row.kinds[j] != SheetData.SHARED) continue;
+                int i = Arrays.binarySearch(ids, 0, unique, (int) row.nums[j]);
+                SharedText value = values[i];
+                if (value == null || value.text.isEmpty()) {
+                    row.kinds[j] = SheetData.EMPTY;
+                    continue;
+                }
+                row.kinds[j] = SheetData.TEXT;
+                row.texts[j] = value.text;
+                if (value.font != null) row.styles[j] = (char) richStyle(row.styles[j], value.font);
+            }
+            if (!numeric) row.nums = null;
+        }
+    }
+
+    private void readSharedStrings(int[] ids, SharedText[] values, int lastMissing)
+            throws IOException, XmlPullParserException {
+        try (ZipParts.Part part = ZipParts.open(zip, sharedStringsPart, xml)) {
+            if (part == null) return;
+            XmlPullParser p = part.parser;
+            int index = -1;
+            int target = 0;
+            while (p.next() != XmlPullParser.END_DOCUMENT) {
+                if (p.getEventType() != XmlPullParser.START_TAG || !"si".equals(p.getName())) continue;
+                index++;
+                if (index != ids[target]) {
+                    XmlUtil.skip(p);
+                    continue;
+                }
+                if (values[target] == null) {
+                    SharedText value = readString(p);
+                    values[target] = value;
+                    if (value.text.length() <= 256) strings.put(index, value);
+                } else {
+                    XmlUtil.skip(p);
+                }
+                if (++target > lastMissing) break;
+            }
+        }
+    }
+
+    private SharedText readString(XmlPullParser p) throws IOException, XmlPullParserException {
+        StringBuilder text = new StringBuilder();
+        Font first = null;
+        int runs = 0;
+        boolean inFirstRun = false;
+        int event;
+        while ((event = p.next()) != XmlPullParser.END_DOCUMENT) {
+            String name = p.getName();
+            if (event == XmlPullParser.START_TAG) {
+                if ("r".equals(name)) inFirstRun = runs++ == 0;
+                else if ("rPh".equals(name) || "phoneticPr".equals(name)) XmlUtil.skip(p);
+                else if ("rPr".equals(name)) {
+                    if (inFirstRun) first = readFont(p, theme != null ? theme : new int[0]);
+                    else XmlUtil.skip(p);
+                } else if ("t".equals(name)) text.append(XmlUtil.text(p));
+            } else if (event == XmlPullParser.END_TAG) {
+                if ("si".equals(name)) break;
+                if ("r".equals(name)) inFirstRun = false;
+            }
+        }
+        return new SharedText(text.toString(), first);
     }
 
     /** The cell style {@code style} with a rich-text run's font; a new style index when it differs. */
@@ -745,7 +814,14 @@ public final class XlsxWorkbook {
                     break;
                 }
                 case "row": {
+                    if (xml.cancelled()) throw new InterruptedIOException();
                     if (row != null) row.trim();
+                    if (cells >= maxCells) {
+                        row = null;
+                        truncated = true;
+                        XmlUtil.skip(p);
+                        break;
+                    }
                     rowNum = XmlUtil.intAttr(p, "r", rowNum + 2) - 1;
                     if (rowNum < 0 || rowNum >= MAX_ROWS) {
                         row = null;
@@ -767,7 +843,8 @@ public final class XlsxWorkbook {
                     break;
                 }
                 case "c": {
-                    if (row == null) {
+                    if (row == null || cells >= maxCells) {
+                        if (cells >= maxCells) truncated = true;
                         XmlUtil.skip(p);
                         break;
                     }
@@ -785,10 +862,6 @@ public final class XlsxWorkbook {
                         else XmlUtil.skip(p);
                     }
                     if (col >= MAX_COLS) break;
-                    if (cells >= maxCells) {
-                        truncated = true;
-                        break;
-                    }
                     boolean added = addCell(row, col, type, value, style);
                     if (added) {
                         cells++;
@@ -840,6 +913,7 @@ public final class XlsxWorkbook {
         }
 
         if (row != null) row.trim();
+        resolveSharedStrings(rows);
         // Pictures outside the data still need their rows and columns.
         for (SheetData.Picture pic : pictures) {
             maxRow = Math.max(maxRow, Math.min(Math.max(pic.fromRow, pic.toRow), MAX_ROWS - 1));
@@ -926,18 +1000,10 @@ public final class XlsxWorkbook {
         String text;
         switch (type) {
             case "s": {
-                int i = XmlUtil.parseInt(value.trim(), -1);
-                text = i >= 0 && i < sharedStrings.length ? sharedStrings[i] : "";
-                if (richFonts != null && i >= 0 && i < richFonts.length && richFonts[i] != null) {
-                    long key = ((long) style << 32) | i;
-                    Integer id = richByString.get(key);
-                    if (id == null) {
-                        id = richStyle(style, richFonts[i]);
-                        richByString.put(key, id);
-                    }
-                    style = id;
-                }
-                break;
+                int index = XmlUtil.parseInt(value.trim(), -1);
+                if (index < 0) return false;
+                row.add(col, SheetData.SHARED, null, index, style);
+                return true;
             }
             case "b":
                 text = "1".equals(value.trim()) || "true".equals(value.trim()) ? "TRUE" : "FALSE";

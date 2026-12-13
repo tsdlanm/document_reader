@@ -30,6 +30,45 @@ final class RecentFiles {
         }
     }
 
+    /** One bookmark per recent URI. Older installations simply have no position yet. */
+    static final class Position {
+        final boolean readingMode;
+        final int index;
+        final int row;
+        final int column;
+
+        Position(boolean readingMode, int index, int row, int column) {
+            this.readingMode = readingMode;
+            this.index = Math.max(0, index);
+            this.row = Math.max(0, row);
+            this.column = Math.max(0, column);
+        }
+
+        static Position load(Context ctx, Uri uri) {
+            String saved = prefs(ctx).getString("position/" + uri, "");
+            String[] parts = saved.split(",");
+            if (parts.length == 4) {
+                try {
+                    return new Position("r".equals(parts[0]), Integer.parseInt(parts[1]),
+                            Integer.parseInt(parts[2]), Integer.parseInt(parts[3]));
+                } catch (NumberFormatException ignored) {
+                    // A stale bookmark must not prevent opening the document.
+                }
+            }
+            return new Position(false, 0, 0, 0);
+        }
+
+        void save(Context ctx, Uri uri) {
+            for (Item it : RecentFiles.load(ctx)) {
+                if (it.uri.equals(uri)) {
+                    prefs(ctx).edit().putString("position/" + uri,
+                            (readingMode ? "r" : "p") + "," + index + "," + row + "," + column).apply();
+                    return;
+                }
+            }
+        }
+    }
+
     private RecentFiles() {
     }
 
@@ -87,6 +126,7 @@ final class RecentFiles {
 
     /** Gives back the lasting read permission taken when the file was opened. */
     private static void release(Context ctx, Uri uri) {
+        prefs(ctx).edit().remove("position/" + uri).apply();
         if (!"content".equals(uri.getScheme())) return;
         try {
             ctx.getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);

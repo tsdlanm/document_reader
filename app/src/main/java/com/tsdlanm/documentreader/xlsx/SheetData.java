@@ -3,10 +3,13 @@ package com.tsdlanm.documentreader.xlsx;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Cells of one worksheet, stored compactly per row. Numbers are formatted lazily when drawn. */
 public final class SheetData {
-    static final byte TEXT = 0, NUMBER = 1, EMPTY = 2;
+    static final byte TEXT = 0, NUMBER = 1, EMPTY = 2, SHARED = 3;
 
     static final class Row {
         int size;
@@ -31,7 +34,7 @@ public final class SheetData {
             kinds[size] = kind;
             texts[size] = text;
             styles[size] = (char) Math.max(0, Math.min(style, Character.MAX_VALUE));
-            if (kind == NUMBER) {
+            if (kind == NUMBER || kind == SHARED) {
                 if (nums == null) nums = new double[cols.length];
                 nums[size] = num;
             }
@@ -96,8 +99,13 @@ public final class SheetData {
 
     /** Sorted distinct texts of a column below the filter header ("" for empty cells). */
     public List<String> filterValues(int col) {
+        return filterValues(col, new AtomicBoolean());
+    }
+
+    public List<String> filterValues(int col, AtomicBoolean cancelled) {
         java.util.TreeSet<String> out = new java.util.TreeSet<>(NATURAL);
         for (int r = filterRange[0] + 1; r <= filterRange[2] && r < rowCount; r++) {
+            if (cancelled.get()) return null;
             String t = text(r, col);
             out.add(t == null ? "" : t);
         }
@@ -106,18 +114,27 @@ public final class SheetData {
 
     /** Shows the rows matching every column's filter and hides the others. */
     public void applyFilter() {
-        if (filterRange == null || filterHeights == null) return;
+        float[] result = filteredHeights(filters, new AtomicBoolean());
+        if (result != null) System.arraycopy(result, 0, rowHeights, 0, result.length);
+    }
+
+    /** Compute a complete snapshot off the UI thread, without mutating the displayed sheet. */
+    public float[] filteredHeights(Map<Integer, Set<String>> selected, AtomicBoolean cancelled) {
+        if (filterRange == null || filterHeights == null) return null;
+        float[] result = rowHeights.clone();
         for (int r = filterRange[0] + 1; r <= filterRange[2] && r < rowCount; r++) {
+            if (cancelled.get()) return null;
             boolean shown = true;
-            for (java.util.Map.Entry<Integer, java.util.Set<String>> f : filters.entrySet()) {
+            for (java.util.Map.Entry<Integer, java.util.Set<String>> f : selected.entrySet()) {
                 String t = text(r, f.getKey());
                 if (!f.getValue().contains(t == null ? "" : t)) {
                     shown = false;
                     break;
                 }
             }
-            rowHeights[r] = shown ? filterHeights[r - filterRange[0] - 1] : 0;
+            result[r] = shown ? filterHeights[r - filterRange[0] - 1] : 0;
         }
+        return result;
     }
 
     /** Numbers in numeric order, then text, as Excel lists filter values; empty last. */

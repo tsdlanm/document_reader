@@ -50,6 +50,7 @@ import com.tsdlanm.documentreader.util.AndroidXml;
 import com.tsdlanm.documentreader.util.DocumentLimits;
 import com.tsdlanm.documentreader.util.MemoryBudget;
 import com.tsdlanm.documentreader.util.Tasks;
+import com.tsdlanm.documentreader.util.ZipParts;
 import com.tsdlanm.documentreader.xlsx.CellPanel;
 import com.tsdlanm.documentreader.xlsx.SheetData;
 import com.tsdlanm.documentreader.xlsx.SheetView;
@@ -63,6 +64,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipFile;
 
@@ -74,6 +79,9 @@ public final class ViewerActivity extends Activity {
     /** Everything produced by the background load; owned by the activity once delivered. */
     private static final class Loaded {
         DocumentType type = DocumentType.UNKNOWN;
+        String name;
+        RecentFiles.Position position;
+        int sheetIndex;
         int error;
         boolean notFound;
         PdfEngine pdf;
@@ -109,7 +117,8 @@ public final class ViewerActivity extends Activity {
     private TextView sheetMessage;
     private LinearLayout tabs;
     private int currentSheet;
-    private int sheetToken;
+    private AtomicBoolean sheetStop = new AtomicBoolean();
+    private AtomicBoolean filterStop = new AtomicBoolean();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -142,8 +151,7 @@ public final class ViewerActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
         setContentView(root);
 
-        name = FileSource.displayName(this, uri);
-        setTitle(TextUtils.isEmpty(name) ? getString(R.string.app_name) : name);
+        setTitle(R.string.app_name);
 
         if (needsStoragePermission()) {
             requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQUEST_STORAGE);
@@ -185,16 +193,20 @@ public final class ViewerActivity extends Activity {
         final Context app = getApplicationContext();
         final Uri target = uri;
         final AtomicBoolean stop = cancelled;
-        final String label = DocumentType.labelFor(name, getIntent().getType());
+        final String mime = getIntent().getType();
         Tasks.io().execute(() -> {
-            final Loaded r = loadInBackground(app, target, label, stop);
+            final Loaded r = loadInBackground(app, target, mime, stop);
             Tasks.main(() -> onLoaded(r));
         });
     }
 
-    private static Loaded loadInBackground(Context ctx, Uri uri, String label, AtomicBoolean stop) {
+    private static Loaded loadInBackground(Context ctx, Uri uri, String mime, AtomicBoolean stop) {
         Loaded r = new Loaded();
         try {
+            r.name = FileSource.displayName(ctx, uri);
+            String label = DocumentType.labelFor(r.name, mime);
+            r.position = RecentFiles.Position.load(ctx, uri);
+            if (stop.get()) throw new java.io.InterruptedIOException();
             try (AssetFileDescriptor asset = FileSource.openAsset(ctx, uri);
                  BufferedInputStream in = new BufferedInputStream(asset.createInputStream(), 1024)) {
                 r.type = FileSource.sniff(in);
@@ -213,20 +225,24 @@ public final class ViewerActivity extends Activity {
                 case PDF:
                     break;
                 case ZIP:
+                    ZipParts.Load xml = new ZipParts.Load(AndroidXml.INSTANCE, stop);
                     if (DocxParser.isDocx(r.zip)) {
                         r.type = DocumentType.DOCX;
-                        r.reader = DocxParser.open(r.zip, AndroidXml.INSTANCE);
+                        r.reader = DocxParser.open(r.zip, xml);
                         r.batchSize = MemoryBudget.low(ctx) ? 160 : 480;
                         readFirstBatch(r);
                     } else if (PptxParser.isPptx(r.zip)) {
                         r.type = DocumentType.PPTX;
-                        r.reader = PptxParser.open(r.zip, AndroidXml.INSTANCE, ctx.getString(R.string.chart));
+                        r.reader = PptxParser.open(r.zip, xml, ctx.getString(R.string.chart));
                         r.batchSize = MemoryBudget.low(ctx) ? 6 : 16;
                         readFirstBatch(r);
                     } else if (XlsxWorkbook.isXlsx(r.zip)) {
                         r.type = DocumentType.XLSX;
-                        r.workbook = XlsxWorkbook.open(r.zip, AndroidXml.INSTANCE);
-                        if (!r.workbook.sheets.isEmpty()) r.firstSheet = r.workbook.loadSheet(0, maxCells());
+                        r.workbook = XlsxWorkbook.open(r.zip, xml);
+                        if (!r.workbook.sheets.isEmpty()) {
+                            if (r.position.index < r.workbook.sheets.size()) r.sheetIndex = r.position.index;
+                            r.firstSheet = r.workbook.loadSheet(r.sheetIndex, maxCells(), stop);
+                        }
                     } else {
                         r.error = R.string.error_unsupported;
                     }
@@ -255,7 +271,11 @@ public final class ViewerActivity extends Activity {
     }
 
     private static void readFirstBatch(Loaded r) throws IOException, org.xmlpull.v1.XmlPullParserException {
-        r.doc = r.reader.next(r.batchSize);
+        int count = r.batchSize;
+        if (r.position.index > 0 && !r.position.readingMode) {
+            count = r.type == DocumentType.DOCX ? Integer.MAX_VALUE : Math.max(count, r.position.index + 1);
+        }
+        r.doc = r.reader.next(count);
         if (!r.reader.hasMore()) {
             r.reader.close();
             r.reader = null;
@@ -348,6 +368,8 @@ public final class ViewerActivity extends Activity {
             return;
         }
         loaded = r;
+        name = r.name;
+        if (!TextUtils.isEmpty(name)) setTitle(name);
         progress.setVisibility(View.GONE);
         if (r.error != 0) {
             if (r.notFound) RecentFiles.remove(this, uri);
@@ -355,9 +377,16 @@ public final class ViewerActivity extends Activity {
             return;
         }
         rememberRecent();
+        resumeIndex = r.type == DocumentType.XLSX ? 0 : r.position.index;
         switch (r.type) {
             case PDF:
                 showPdf(r.pdf);
+                if (resumeIndex > 0) pdfView.post(() -> {
+                    if (!destroyed) {
+                        pdfView.goToPage(Math.min(resumeIndex, pdfView.getPageCount() - 1));
+                        resumeIndex = 0;
+                    }
+                });
                 readAnnotations(r);
                 break;
             case DOCX:
@@ -552,11 +581,27 @@ public final class ViewerActivity extends Activity {
             showMessage(getString(R.string.empty_document));
             return;
         }
-        if (r.pages != null) showDocPages();
+        if (r.pages != null && !r.position.readingMode) showDocPages();
         else showDocList();
     }
 
+    private int resumeIndex;
     private boolean readingMore, finishForPages, finishForJump;
+
+    private void restoreDocumentPosition() {
+        if (destroyed || resumeIndex <= 0) return;
+        if (docList != null) {
+            if (docAdapter.getCount() <= resumeIndex && loaded.reader != null) {
+                readMore();
+                return;
+            }
+            docList.setSelection(Math.min(resumeIndex, Math.max(0, docAdapter.getCount() - 1)));
+        } else if (docPages != null) {
+            if (docPages.getPageCount() <= resumeIndex && !layoutDone) return;
+            docPages.goToPage(Math.min(resumeIndex, docPages.getPageCount() - 1));
+        } else return;
+        resumeIndex = 0;
+    }
 
     private void requestNearEnd() {
         if (destroyed || loaded == null || loaded.reader == null || readingMore) return;
@@ -570,11 +615,11 @@ public final class ViewerActivity extends Activity {
     private void readMore() {
         if (readingMore || loaded.reader == null || destroyed) return;
         // Never modify the first set of blocks while the layout worker is traversing it.
-        if (loaded.pages != null && !layoutDone) return;
+        if (loaded.pages != null && layoutStarted && !layoutDone) return;
         final DocModel.Reader reader = loaded.reader;
         final int count = loaded.batchSize;
         final boolean slides = loaded.type == DocumentType.PPTX;
-        final boolean layoutSlides = slides && loaded.pages != null;
+        final boolean layoutSlides = slides && layoutDone && loaded.pages != null;
         // The worker owns the cursor until delivery. No UI read can race its XML parser.
         loaded.reader = null;
         readingMore = true;
@@ -619,6 +664,7 @@ public final class ViewerActivity extends Activity {
             if (!slides) loaded.pages = PageLayout.create(loaded.doc);
         }
         readingMore = false;
+        if (docList != null && resumeIndex > 0) docList.post(this::restoreDocumentPosition);
         updatePageSubtitle();
         if (loaded.reader == null) {
             progress.setVisibility(View.GONE);
@@ -678,6 +724,7 @@ public final class ViewerActivity extends Activity {
                 Tasks.main(() -> {
                     if (destroyed || loaded == null || loaded.pages != l) return;
                     layoutDone = true;
+                    restoreDocumentPosition();
                     updatePageSubtitle();
                     requestNearEnd();
                 });
@@ -748,6 +795,7 @@ public final class ViewerActivity extends Activity {
         root.addView(docList, 0, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         bindDocAdapter(1f);
+        if (resumeIndex > 0) docList.post(this::restoreDocumentPosition);
         docList.setOnScrollListener(new AbsListView.OnScrollListener() {
             @Override
             public void onScrollStateChanged(AbsListView view, int state) {
@@ -827,18 +875,29 @@ public final class ViewerActivity extends Activity {
         if (r.workbook.sheets.isEmpty()) {
             sheetMessage.setVisibility(View.VISIBLE);
         } else {
-            // Always opens on the first sheet, from its first cell.
-            showSheet(0, r.firstSheet);
+            showSheet(r.sheetIndex, r.firstSheet);
+            highlightTab();
+            sheetView.post(() -> {
+                if (!destroyed && currentSheet == r.sheetIndex) {
+                    sheetView.restoreCell(r.position.row, r.position.column);
+                }
+            });
             r.firstSheet = null;
         }
     }
 
     private void selectSheet(final int index) {
-        if (index == currentSheet && sheetToken > 0) return;
-        final int token = ++sheetToken;
+        if (index == currentSheet && sheetData != null) return;
+        sheetStop.set(true);
+        filterStop.set(true);
+        final AtomicBoolean stop = new AtomicBoolean();
+        sheetStop = stop;
         currentSheet = index;
         highlightTab();
         searchCancel.set(true);
+        hits = new int[0];
+        searchCount.setText("");
+        cellPanel.hide();
         sheetData = null;
         sheetView.setData(null);
         sheetMessage.setVisibility(View.GONE);
@@ -849,7 +908,7 @@ public final class ViewerActivity extends Activity {
             SheetData data = null;
             int error = R.string.error_open;
             try {
-                data = wb.loadSheet(index, maxCells());
+                data = wb.loadSheet(index, maxCells(), stop);
             } catch (DocumentLimits.TooLarge e) {
                 error = R.string.error_size_limit;
             } catch (OutOfMemoryError e) {
@@ -860,7 +919,7 @@ public final class ViewerActivity extends Activity {
             final int errorMessage = error;
             final SheetData result = data;
             Tasks.main(() -> {
-                if (destroyed || token != sheetToken) return;
+                if (destroyed || stop.get()) return;
                 progress.setVisibility(View.GONE);
                 if (result == null) {
                     sheetMessage.setText(errorMessage);
@@ -875,7 +934,6 @@ public final class ViewerActivity extends Activity {
     private void showSheet(int index, SheetData data) {
         currentSheet = index;
         sheetData = data;
-        if (sheetToken == 0) sheetToken = 1;
         highlightTab();
         sheetView.setData(data);
         cellPanel.hide();
@@ -890,40 +948,91 @@ public final class ViewerActivity extends Activity {
     private void showFilter(int col) {
         final SheetData data = sheetData;
         if (data == null || data.filterRange == null) return;
-        final List<String> values = data.filterValues(col);
+        filterStop.set(true);
+        AtomicBoolean stop = new AtomicBoolean();
+        filterStop = stop;
+        progress.setVisibility(View.VISIBLE);
+        progress.bringToFront();
+        Tasks.io().execute(() -> {
+            try {
+                List<String> values = data.filterValues(col, stop);
+                if (values == null || stop.get()) return;
+                Set<String> shown = data.filters.get(col);
+                boolean[] checked = new boolean[values.size()];
+                String[] labels = new String[values.size()];
+                String blank = getString(R.string.filter_blank);
+                for (int i = 0; i < values.size(); i++) {
+                    if (stop.get()) return;
+                    String value = values.get(i);
+                    labels[i] = value.isEmpty() ? blank : value;
+                    checked[i] = shown == null || shown.contains(value);
+                }
+                Tasks.main(() -> {
+                    if (stop.get() || data != sheetData || destroyed) return;
+                    progress.setVisibility(View.GONE);
+                    displayFilter(data, col, values, labels, checked);
+                });
+            } catch (OutOfMemoryError error) {
+                filterFailed(stop);
+            }
+        });
+    }
+
+    private void filterFailed(AtomicBoolean stop) {
+        Tasks.main(() -> {
+            if (stop.get() || destroyed) return;
+            progress.setVisibility(View.GONE);
+            Toast.makeText(this, R.string.error_too_large, Toast.LENGTH_LONG).show();
+        });
+    }
+
+    private void displayFilter(SheetData data, int col, List<String> values, String[] labels, boolean[] checked) {
         if (values.isEmpty()) return;
-        java.util.Set<String> shown = data.filters.get(col);
-        final boolean[] checked = new boolean[values.size()];
-        String[] labels = new String[values.size()];
-        for (int i = 0; i < values.size(); i++) {
-            String v = values.get(i);
-            labels[i] = v.isEmpty() ? getString(R.string.filter_blank) : v;
-            checked[i] = shown == null || shown.contains(v);
-        }
         String header = data.text(data.filterRange[0], col);
         new AlertDialog.Builder(this)
                 .setTitle(header == null || header.isEmpty() ? SheetData.columnName(col) : header)
                 .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
-                .setPositiveButton(android.R.string.ok, (d, which) -> {
-                    java.util.Set<String> keep = new java.util.HashSet<>();
-                    for (int i = 0; i < checked.length; i++) if (checked[i]) keep.add(values.get(i));
-                    if (keep.size() == values.size()) data.filters.remove(col);
-                    else data.filters.put(col, keep);
-                    applyFilter(data);
-                })
-                .setNeutralButton(R.string.filter_clear, (d, which) -> {
-                    data.filters.remove(col);
-                    applyFilter(data);
-                })
+                .setPositiveButton(android.R.string.ok, (d, which) -> applyFilter(data, col, values, checked))
+                .setNeutralButton(R.string.filter_clear, (d, which) -> applyFilter(data, col, values, null))
                 .setNegativeButton(android.R.string.cancel, null)
                 .show();
     }
 
-    private void applyFilter(SheetData data) {
-        if (data != sheetData) return;
-        data.applyFilter();
-        sheetView.rowsChanged();
-        cellPanel.hide();
+    private void applyFilter(SheetData data, int col, List<String> values, boolean[] checked) {
+        if (data != sheetData || destroyed) return;
+        filterStop.set(true);
+        AtomicBoolean stop = new AtomicBoolean();
+        filterStop = stop;
+        Map<Integer, Set<String>> next = new HashMap<>(data.filters);
+        progress.setVisibility(View.VISIBLE);
+        progress.bringToFront();
+        Tasks.io().execute(() -> {
+            try {
+                next.remove(col);
+                if (checked != null) {
+                    Set<String> keep = new HashSet<>();
+                    for (int i = 0; i < checked.length; i++) {
+                        if (stop.get()) return;
+                        if (checked[i]) keep.add(values.get(i));
+                    }
+                    if (keep.size() != values.size()) next.put(col, keep);
+                }
+                float[] result = data.filteredHeights(next, stop);
+                Tasks.main(() -> {
+                    if (destroyed || stop.get() || data != sheetData) return;
+                    progress.setVisibility(View.GONE);
+                    if (result == null) return;
+                    data.filters.clear();
+                    data.filters.putAll(next);
+                    System.arraycopy(result, 0, data.rowHeights, 0, result.length);
+                    sheetView.rowsChanged();
+                    cellPanel.hide();
+                    if (searchBar.getVisibility() == View.VISIBLE) runSearch();
+                });
+            } catch (OutOfMemoryError error) {
+                filterFailed(stop);
+            }
+        });
     }
 
     // -------------------------------------------------------------- search
@@ -1240,9 +1349,28 @@ public final class ViewerActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        if (loaded == null || loaded.error != 0 || resumeIndex > 0) return;
+        RecentFiles.Position position;
+        if (pdfView != null) position = new RecentFiles.Position(false, pdfView.getCurrentPage(), 0, 0);
+        else if (docPages != null && docPages.getPageCount() > 0) {
+            position = new RecentFiles.Position(false, docPages.getCurrentPage(), 0, 0);
+        } else if (docList != null) {
+            position = new RecentFiles.Position(true, docList.getFirstVisiblePosition(), 0, 0);
+        } else if (sheetData != null) {
+            position = new RecentFiles.Position(false, currentSheet, sheetView.firstVisibleRow(),
+                    sheetView.firstVisibleColumn());
+        } else return;
+        position.save(this, uri);
+    }
+
+    @Override
     protected void onDestroy() {
         destroyed = true;
         cancelled.set(true);
+        sheetStop.set(true);
+        filterStop.set(true);
         searchCancel.set(true);
         if (pdfView != null) pdfView.release();
         if (docPages != null) docPages.release();

@@ -7,6 +7,8 @@ import java.io.Closeable;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -140,11 +142,22 @@ public final class ZipParts {
     /** All parsers for a single load share the same uncompressed byte allowance. */
     public static final class Load implements XmlFactory {
         private final XmlFactory factory;
-        private final Budget budget = new Budget(
-                2 * DocumentLimits.partLimit(Runtime.getRuntime().maxMemory()));
+        private final Budget budget;
+        private final AtomicBoolean stop;
 
         public Load(XmlFactory factory) {
+            this(factory, null);
+        }
+
+        public Load(XmlFactory factory, AtomicBoolean stop) {
             this.factory = factory;
+            this.stop = stop;
+            budget = new Budget(2 * DocumentLimits.partLimit(Runtime.getRuntime().maxMemory()), this);
+        }
+
+        @Override
+        public boolean cancelled() {
+            return (stop != null && stop.get()) || factory.cancelled();
         }
 
         @Override
@@ -161,6 +174,11 @@ public final class ZipParts {
     static final class Budget {
         long left;
         long untilCheck;
+        private final XmlFactory owner;
+
+        void check() throws IOException {
+            if (owner != null && owner.cancelled()) throw new InterruptedIOException();
+        }
 
         void consume(long bytes) throws IOException {
             left -= bytes;
@@ -172,6 +190,11 @@ public final class ZipParts {
         }
 
         Budget(long bytes) {
+            this(bytes, null);
+        }
+
+        Budget(long bytes, XmlFactory owner) {
+            this.owner = owner;
             left = bytes;
         }
     }
@@ -191,6 +214,7 @@ public final class ZipParts {
 
         @Override
         public long skip(long count) throws IOException {
+            budget.check();
             if (count <= 0) return 0;
             long skipped = super.skip(Math.min(count, budget.left));
             budget.consume(skipped);
@@ -199,6 +223,7 @@ public final class ZipParts {
 
         @Override
         public int read() throws IOException {
+            budget.check();
             if (budget.left == 0) {
                 if (super.read() == -1) return -1;
                 throw new DocumentLimits.TooLarge();
@@ -210,6 +235,7 @@ public final class ZipParts {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
+            budget.check();
             if (len == 0) return 0;
             if (budget.left == 0) return read();
             int n = super.read(b, off, (int) Math.min(len, budget.left));

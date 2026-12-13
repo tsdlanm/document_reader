@@ -11,5 +11,9 @@ public interface XmlFactory {
         return in;
     }
 
+    default boolean cancelled() {
+        return false;
+    }
+
     XmlPullParser newParser() throws XmlPullParserException;
 }
