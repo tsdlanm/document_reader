@@ -579,17 +579,14 @@ public final class ViewerActivity extends Activity {
 
     private void askPage() {
         if (pdfView == null && docPages == null) return;
-        if (docPages != null && loaded.type == DocumentType.PPTX && (loaded.reader != null || readingMore)) {
-            finishForJump = true;
-            progress.setVisibility(View.VISIBLE);
-            progress.bringToFront();
-            readMore();
-            return;
-        }
+        // The visible count is unknown until hidden slides have been skipped. Ask first.
+        boolean partialSlides = docPages != null && loaded.type == DocumentType.PPTX
+                && (loaded.reader != null || readingMore || !layoutDone);
         final int count = pdfView != null ? pdfView.getPageCount() : docPages.getPageCount();
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
-        input.setHint(getString(R.string.page_hint, count));
+        if (partialSlides) input.setHint(R.string.slide_number);
+        else input.setHint(getString(R.string.page_hint, count));
         FrameLayout box = new FrameLayout(this);
         int pad = dp(20);
         box.setPadding(pad, dp(8), pad, 0);
@@ -600,9 +597,8 @@ public final class ViewerActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok, (d, which) -> {
                     try {
-                        int page = Math.max(1, Math.min(count, Integer.parseInt(input.getText().toString().trim())));
-                        if (pdfView != null) pdfView.goToPage(page - 1);
-                        else if (docPages != null) docPages.goToPage(page - 1);
+                        int index = Math.max(1, Integer.parseInt(input.getText().toString().trim())) - 1;
+                        jumpToPage(index);
                     } catch (NumberFormatException ignored) {
                     }
                 })
@@ -611,6 +607,24 @@ public final class ViewerActivity extends Activity {
             dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
         }
         dialog.show();
+    }
+
+    private void jumpToPage(int index) {
+        if (pdfView != null) {
+            pdfView.goToPage(Math.min(index, pdfView.getPageCount() - 1));
+        } else if (docPages != null) {
+            if (loaded.type == DocumentType.PPTX) {
+                // Reuse the bookmark loader, including its bounded batches and EOF clamp.
+                // A new request replaces a pending one, even while a batch is in flight.
+                resumeIndex = index;
+                if (index > 0) {
+                    restoreDocumentPosition();
+                    return;
+                }
+                progress.setVisibility(View.GONE);
+            }
+            docPages.goToPage(Math.min(index, docPages.getPageCount() - 1));
+        }
     }
 
     // ---------------------------------------------------------------- DOCX
@@ -636,7 +650,7 @@ public final class ViewerActivity extends Activity {
 
     private int resumeIndex;
     private int pendingReadingRow = -1;
-    private boolean readingMore, finishForPages, finishForJump;
+    private boolean readingMore, finishForPages;
 
     private void restoreDocumentPosition() {
         if (destroyed) return;
@@ -665,7 +679,7 @@ public final class ViewerActivity extends Activity {
                     return;
                 }
             }
-            if (!finishForJump && !finishForPages) progress.setVisibility(View.GONE);
+            if (!finishForPages) progress.setVisibility(View.GONE);
             docPages.goToPage(Math.min(resumeIndex, docPages.getPageCount() - 1));
         } else return;
         resumeIndex = 0;
@@ -673,7 +687,7 @@ public final class ViewerActivity extends Activity {
 
     private void requestNearEnd() {
         if (destroyed || loaded == null || loaded.reader == null || readingMore) return;
-        if (finishForPages || finishForJump
+        if (finishForPages
                 || (docList != null && docList.getLastVisiblePosition() + 17 >= docList.getCount())
                 || (docPages != null && docPages.getCurrentPage() + 3 >= docPages.getPageCount())) {
             readMore();
@@ -703,7 +717,7 @@ public final class ViewerActivity extends Activity {
                         ? R.string.error_too_large : R.string.error_open;
                 Tasks.main(() -> {
                     if (destroyed) return;
-                    readingMore = finishForPages = finishForJump = false;
+                    readingMore = finishForPages = false;
                     resumeIndex = 0;
                     progress.setVisibility(View.GONE);
                     Toast.makeText(this, messageId, Toast.LENGTH_LONG).show();
@@ -749,12 +763,10 @@ public final class ViewerActivity extends Activity {
         if (loaded.reader == null) {
             progress.setVisibility(View.GONE);
             boolean pages = finishForPages;
-            boolean jump = finishForJump;
-            finishForPages = finishForJump = false;
+            finishForPages = false;
             if (pages && docList != null) toggleDocMode();
-            if (jump && docPages != null) askPage();
             invalidateOptionsMenu();
-        } else if (finishForPages || finishForJump) {
+        } else if (finishForPages) {
             readMore();
         } else if (docList != null) {
             docList.post(this::requestNearEnd);
@@ -833,7 +845,6 @@ public final class ViewerActivity extends Activity {
                     if (docPages != null) toggleDocMode();
                     loaded.pages = null;
                     pendingReadingRow = -1;
-                    finishForJump = false;
                     progress.setVisibility(View.GONE);
                     invalidateOptionsMenu();
                     requestNearEnd();

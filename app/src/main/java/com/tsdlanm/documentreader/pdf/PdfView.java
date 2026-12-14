@@ -17,6 +17,7 @@ import android.view.View;
 import android.widget.OverScroller;
 
 import com.tsdlanm.documentreader.util.MemoryBudget;
+import com.tsdlanm.documentreader.util.PageNavigation;
 
 import java.util.HashSet;
 
@@ -88,6 +89,7 @@ public final class PdfView extends View {
 
     private boolean scaling, flinging, draggingThumb;
     private float thumbGrab;
+    private final PageNavigation navigation = new PageNavigation();
     private int currentPage = -1;
     private OnPageChangeListener listener;
     private ValueAnimator zoomAnimator;
@@ -270,6 +272,7 @@ public final class PdfView extends View {
     /** Some page is not the size of the first: lay out again, keeping the page being read in place. */
     private void pageSizesChanged() {
         if (engine == null || tops.length == 0) return;
+        int selected = navigation.selected();
         int page = pageAt((sy + viewH / 2f) / zoom);
         float within = ((sy + viewH / 2f) / zoom - tops[page]) / Math.max(1f, hs[page]);
         generation++;
@@ -277,6 +280,10 @@ public final class PdfView extends View {
         pending.clear();
         dropTiles();
         layoutPages();
+        if (selected >= 0) {
+            goToPage(selected);
+            return;
+        }
         if (page < tops.length) sy = (tops[page] + within * hs[page]) * zoom - viewH / 2f;
         clampScroll();
         invalidate();
@@ -291,14 +298,19 @@ public final class PdfView extends View {
     }
 
     public int getCurrentPage() {
-        return Math.max(0, currentPage);
+        int count = tops.length;
+        if (count == 0 || viewH == 0) return 0;
+        int centre = pageAt((sy + viewH / 2f) / zoom);
+        return navigation.current(centre, count, sy, maxScrollY(), topInset);
     }
 
     public void goToPage(int index) {
         if (engine == null || index < 0 || index >= tops.length) return;
+        if (zoomAnimator != null) zoomAnimator.cancel();
         scroller.forceFinished(true);
-        sy = (tops[index] - gap) * zoom - topInset;
+        sy = PageNavigation.target(tops[index], tops[index] + hs[index], gap, zoom, topInset, viewH);
         clampScroll();
+        navigation.select(index, sy, zoom);
         invalidate();
     }
 
@@ -337,6 +349,7 @@ public final class PdfView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        int selected = navigation.selected();
         float anchor = contentH > 0 ? (sy + viewH / 2f) / (contentH * zoom) : 0f;
         boolean widthChanged = w != viewW;
         viewW = w;
@@ -351,6 +364,10 @@ public final class PdfView extends View {
         int visible = MemoryBudget.visibleKb(w, h, TILE, compact ? 2 : 4);
         tiles.resize(Math.max(visible, Math.min(MemoryBudget.cacheKb(getContext(), 38), visible * 3 / 2)));
         oldTiles.resize(Math.min(MemoryBudget.cacheKb(getContext(), 12), visible));
+        if (selected >= 0) {
+            goToPage(selected);
+            return;
+        }
         // Rotation keeps the middle in view; a toolbar hiding or showing (same width) keeps the
         // scroll, so the page moves with the toolbar instead of jumping.
         if (contentH > 0 && widthChanged) sy = anchor * contentH * zoom - h / 2f;
@@ -389,6 +406,7 @@ public final class PdfView extends View {
         sx = Math.max(0, Math.min(sx, maxScrollX()));
         // Up to topInset above the first page: room for the floating toolbar.
         sy = Math.max(-topInset, Math.min(sy, maxScrollY()));
+        navigation.moved(sy, zoom);
     }
 
     private int pageAt(float y) {
@@ -435,7 +453,7 @@ public final class PdfView extends View {
         drawTiles(canvas, first, last);
         drawThumb(canvas);
 
-        int page = pageAt((sy + viewH / 2f) / zoom);
+        int page = getCurrentPage();
         if (page != currentPage) {
             currentPage = page;
             if (listener != null) post(() -> listener.onPageChanged(currentPage));

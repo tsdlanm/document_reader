@@ -1,5 +1,7 @@
 package com.tsdlanm.documentreader.docx;
 
+import com.tsdlanm.documentreader.util.PageNavigation;
+
 import org.junit.Test;
 
 import static org.junit.Assert.*;
@@ -38,6 +40,31 @@ public class PageStripTest {
         }
         assertEquals(504, strip.size());
         assertEquals(target, strip.pageAt(strip.target(target, 1, INSET, HEIGHT) + HEIGHT / 2f));
+    }
+
+    @Test
+    public void lastSlideRemainsSelectedAfterReturningFromDoubleZoom() {
+        PageStrip strip = slides(500);
+        assertFalse(strip.ready(499, 1, INSET, HEIGHT));
+        float max = strip.height() - HEIGHT;
+        float y = Math.min(max, strip.target(499, 1, INSET, HEIGHT));
+        int centre = strip.pageAt(y + HEIGHT / 2f);
+        assertEquals(498, centre);
+        PageNavigation nav = new PageNavigation();
+        float zoomedY = Math.min(2 * strip.height() - HEIGHT, strip.target(499, 2, INSET, HEIGHT));
+        int saved = strip.pageAt((zoomedY + HEIGHT / 2f) / 2);
+        assertEquals(499, saved);
+        nav.select(saved, y, 1);
+        assertEquals(saved, nav.current(centre, strip.size(), y, max, INSET));
+    }
+
+    @Test
+    public void jumpToTwentyNeedsOnlyFourSmallBatches() {
+        PageStrip strip = slides(6);
+        while (strip.size() < 500 && !strip.ready(19, 1, INSET, HEIGHT)) {
+            for (int i = 0; i < 6; i++) strip.append(SLIDE);
+        }
+        assertEquals(24, strip.size());
     }
 
     @Test

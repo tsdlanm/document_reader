@@ -30,6 +30,7 @@ import android.widget.Toast;
 
 import com.tsdlanm.documentreader.R;
 import com.tsdlanm.documentreader.util.MemoryBudget;
+import com.tsdlanm.documentreader.util.PageNavigation;
 import com.tsdlanm.documentreader.util.Tasks;
 import com.tsdlanm.documentreader.util.PictureSource;
 
@@ -103,6 +104,7 @@ public final class DocPageView extends View {
     }
     private boolean scaling, draggingThumb;
     private float thumbGrab;
+    private final PageNavigation navigation = new PageNavigation();
     private int currentPage = -1;
     private OnPageChangeListener listener;
     private ValueAnimator zoomAnimator;
@@ -245,7 +247,10 @@ public final class DocPageView extends View {
     }
 
     public int getCurrentPage() {
-        return Math.max(0, currentPage);
+        int count = strip.size();
+        if (count == 0 || viewH == 0) return 0;
+        int centre = pageAt((sy + viewH / 2f) / zoom);
+        return navigation.current(centre, count, sy, maxScrollY(), topInset);
     }
 
     public boolean canRestorePage(int index) {
@@ -254,9 +259,11 @@ public final class DocPageView extends View {
 
     public void goToPage(int index) {
         if (layout == null || index < 0 || index >= strip.size()) return;
+        if (zoomAnimator != null) zoomAnimator.cancel();
         scroller.forceFinished(true);
         sy = strip.target(index, zoom, topInset, viewH);
         clampScroll();
+        navigation.select(index, sy, zoom);
         invalidate();
     }
 
@@ -299,11 +306,16 @@ public final class DocPageView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        int selected = navigation.selected();
         float anchor = contentH > 0 ? (sy + viewH / 2f) / (contentH * zoom) : 0f;
         viewW = w;
         viewH = h;
         tiles.resize(Math.max(MemoryBudget.cacheKb(getContext(), 50), MemoryBudget.visibleKb(w, h + TILE, TILE, 4)));
         layoutPages();
+        if (selected >= 0) {
+            goToPage(selected);
+            return;
+        }
         // Rotation keeps the middle in view; a toolbar hiding or showing (same width) keeps the
         // scroll, so the page moves with the toolbar instead of jumping.
         if (contentH > 0 && w != oldw) sy = anchor * contentH * zoom - h / 2f;
@@ -335,6 +347,7 @@ public final class DocPageView extends View {
         sx = Math.max(0, Math.min(sx, maxScrollX()));
         // Up to topInset above the first page: room for the floating toolbar.
         sy = Math.max(-topInset, Math.min(sy, maxScrollY()));
+        navigation.moved(sy, zoom);
     }
 
     private int pageAt(float y) {
@@ -413,7 +426,7 @@ public final class DocPageView extends View {
         drawHandles(canvas);
         drawThumb(canvas);
 
-        int page = pageAt((sy + viewH / 2f) / zoom);
+        int page = getCurrentPage();
         if (page != currentPage) {
             currentPage = page;
             if (listener != null) post(() -> listener.onPageChanged(currentPage));

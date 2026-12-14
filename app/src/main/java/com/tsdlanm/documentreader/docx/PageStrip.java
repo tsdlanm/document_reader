@@ -1,5 +1,7 @@
 package com.tsdlanm.documentreader.docx;
 
+import com.tsdlanm.documentreader.util.PageNavigation;
+
 import java.util.Arrays;
 
 /** Vertical page positions at fit-to-width. Only a change of scale requires rebuilding them. */
@@ -44,13 +46,9 @@ final class PageStrip {
         return ans;
     }
 
-    /** Tall pages start below the toolbar. Short slides are centred so the centre-based
-     * page indicator and bookmark still identify the slide we just restored. */
     float target(int i, float zoom, int inset, int viewport) {
         float bottom = (i + 1 < count ? tops[i + 1] : end) - gap;
-        float alignTop = (tops[i] - gap) * zoom - inset;
-        float centre = (tops[i] + bottom) * zoom / 2f - viewport / 2f;
-        return bottom * zoom > alignTop + viewport / 2f ? alignTop : centre;
+        return PageNavigation.target(tops[i], bottom, gap, zoom, inset, viewport);
     }
 
     /** Wait for the space below a bookmarked slide before applying the scroll clamp. */
