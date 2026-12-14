@@ -5,11 +5,11 @@ Aplikasi Android yang sangat ringan untuk **membaca** dokumen. Ukurannya sekitar
 ## Cara mengunduh dan memasang
 
 1. Buka halaman rilis: **[github.com/tsdlanm/document_reader/releases/latest](https://github.com/tsdlanm/document_reader/releases/latest)**
-2. Di bagian **Assets**, ketuk file **PembacaDokumen-v1.1.apk** (nama versinya mengikuti rilis terbaru) untuk mengunduhnya.
+2. Di bagian **Assets**, ketuk file **PembacaDokumen-v1.2.apk** (nama versinya mengikuti rilis terbaru) untuk mengunduhnya.
 3. Buka file yang sudah diunduh, lalu ketuk **Pasang** (*Install*).
 4. Kalau HP menolak dengan pesan *instal dari sumber tidak dikenal*, ketuk **Pengaturan** pada pesan itu dan izinkan untuk browser atau pengelola file yang Anda pakai. Izin ini bisa dicabut lagi setelah selesai.
 
-**Memperbarui:** unduh APK versi terbaru dengan cara yang sama lalu pasang di atas aplikasi yang lama. Daftar file terbaru tidak hilang.
+**Memperbarui dari v1.2 atau yang lebih baru.** Unduh APK versi terbaru dan pasang di atas versi yang sudah ada agar daftar file terbaru tetap tersedia.
 
 **Pergantian kunci.** Jika versi lama memakai kunci pengembangan dan APK baru memakai kunci rilis pribadi, Android akan menolak pembaruan langsung. Menghapus aplikasi lama sebelum memasang APK baru akan menghapus data lokal aplikasi, termasuk daftar file terbaru.
 
