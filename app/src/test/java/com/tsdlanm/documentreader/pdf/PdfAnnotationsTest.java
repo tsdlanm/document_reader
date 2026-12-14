@@ -122,6 +122,28 @@ public class PdfAnnotationsTest {
     }
 
     @Test
+    public void lowSpacePreservesLinksAndRemovesPartialPdf() throws IOException {
+        File in = sample();
+        File dir = new File(tmp.getRoot().getPath()) {
+            @Override public long getUsableSpace() {
+                return 5L * 1024 * 1024 + in.length() - new File(this, "flat.pdf").length();
+            }
+        };
+        File out = new File(dir, "flat.pdf") {
+            @Override public File getAbsoluteFile() { return this; }
+            @Override public File getParentFile() { return dir; }
+        };
+        try (FileInputStream s = new FileInputStream(in)) {
+            PdfAnnotations.Result r = PdfAnnotations.read(s.getChannel(), 2, out);
+            assertNotNull(r);
+            assertTrue(r.lowSpace);
+            assertNull(r.flattened);
+            assertFalse(out.exists());
+            assertEquals(2, r.links[0].length);
+        }
+    }
+
+    @Test
     public void nothingToDrawLeavesNoCopy() throws IOException {
         File in = pdf(
                 "<< /Type /Catalog /Pages 2 0 R >>",

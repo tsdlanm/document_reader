@@ -4,11 +4,11 @@ import android.Manifest;
 import android.app.ActionBar;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.UriPermission;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -46,18 +46,22 @@ import com.tsdlanm.documentreader.pdf.PdfAnnotations;
 import com.tsdlanm.documentreader.pdf.PdfEngine;
 import com.tsdlanm.documentreader.pdf.PdfView;
 import com.tsdlanm.documentreader.util.AndroidXml;
+import com.tsdlanm.documentreader.util.CacheSpace;
 import com.tsdlanm.documentreader.util.Tasks;
 import com.tsdlanm.documentreader.xlsx.CellPanel;
 import com.tsdlanm.documentreader.xlsx.SheetData;
 import com.tsdlanm.documentreader.xlsx.SheetView;
 import com.tsdlanm.documentreader.xlsx.XlsxWorkbook;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipFile;
 
 /** Opens one document and shows it with the matching viewer. */
@@ -88,6 +92,7 @@ public final class ViewerActivity extends Activity {
     private ProgressBar progress;
     private TextView message;
     private boolean destroyed;
+    private final AtomicBoolean cancelled = new AtomicBoolean();
 
     private Loaded loaded;
     private PdfView pdfView;
@@ -107,6 +112,7 @@ public final class ViewerActivity extends Activity {
         // The toolbar floats over the document, so hiding or showing it never moves the page.
         getWindow().requestFeature(android.view.Window.FEATURE_ACTION_BAR_OVERLAY);
         super.onCreate(savedInstanceState);
+        FileSource.onStartup(this);
         // Office-compatible fonts; usually already cached, so ready before the layout needs them.
         FontMatch.prefetch(this);
         uri = uriFrom(getIntent());
@@ -177,25 +183,31 @@ public final class ViewerActivity extends Activity {
         final Uri target = uri;
         final String label = DocumentType.labelFor(name, getIntent().getType());
         Tasks.io().execute(() -> {
-            final Loaded r = loadInBackground(app, target, label);
+            final Loaded r = loadInBackground(app, target, label, cancelled);
             Tasks.main(() -> onLoaded(r));
         });
     }
 
-    private static Loaded loadInBackground(Context ctx, Uri uri, String label) {
+    private static Loaded loadInBackground(Context ctx, Uri uri, String label, AtomicBoolean cancelled) {
         Loaded r = new Loaded();
-        ContentResolver cr = ctx.getContentResolver();
         try {
-            byte[] head = new byte[1024];
-            int n = FileSource.readHead(cr, uri, head);
-            r.type = DocumentType.sniff(head, n);
+            if (cancelled.get()) return r;
+            try (AssetFileDescriptor asset = ctx.getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                if (asset == null) throw new IOException("Cannot open document");
+                try (InputStream in = new BufferedInputStream(asset.createInputStream(), 1024)) {
+                    r.type = FileSource.sniff(in);
+                    if (r.type == DocumentType.ZIP) {
+                        r.temp = FileSource.localFile(ctx, uri, in, asset.getLength(), cancelled);
+                    } else if (r.type == DocumentType.PDF) {
+                        openPdf(ctx, uri, r, in, asset.getLength(), cancelled);
+                    }
+                }
+            }
+            if (cancelled.get()) throw new java.io.InterruptedIOException();
             switch (r.type) {
                 case PDF:
-                    openPdf(ctx, uri, r);
                     break;
                 case ZIP:
-                    r.temp = FileSource.localFile(ctx, uri);
-                    FileSource.clearCache(ctx, r.temp);
                     r.zip = new ZipFile(r.temp);
                     if (DocxParser.isDocx(r.zip)) {
                         r.type = DocumentType.DOCX;
@@ -224,6 +236,8 @@ public final class ViewerActivity extends Activity {
         } catch (FileNotFoundException | SecurityException e) {
             r.error = R.string.error_not_found;
             r.notFound = true;
+        } catch (CacheSpace.LowSpace e) {
+            r.error = R.string.error_cache_space;
         } catch (OutOfMemoryError e) {
             r.error = R.string.error_too_large;
         } catch (Exception e) {
@@ -233,7 +247,8 @@ public final class ViewerActivity extends Activity {
         return r;
     }
 
-    private static void openPdf(Context ctx, Uri uri, Loaded r) throws IOException {
+    private static void openPdf(Context ctx, Uri uri, Loaded r, InputStream in, long length,
+                                AtomicBoolean cancelled) throws IOException {
         ParcelFileDescriptor pfd = null;
         try {
             pfd = ctx.getContentResolver().openFileDescriptor(uri, "r");
@@ -253,8 +268,7 @@ public final class ViewerActivity extends Activity {
                 closeQuietly(pfd);
             }
         }
-        r.temp = FileSource.localFile(ctx, uri);
-        FileSource.clearCache(ctx, r.temp);
+        r.temp = FileSource.localFile(ctx, uri, in, length, cancelled);
         ParcelFileDescriptor local = ParcelFileDescriptor.open(r.temp, ParcelFileDescriptor.MODE_READ_ONLY);
         try {
             r.pdf = PdfEngine.open(local);
@@ -391,9 +405,8 @@ public final class ViewerActivity extends Activity {
             ParcelFileDescriptor pfd = null;
             FileInputStream in = null;
             try {
-                File dir = new File(app.getCacheDir(), "open");
-                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No cache dir");
-                out = new File(dir, "flat_" + System.nanoTime());
+                if (cancelled.get()) return;
+                out = File.createTempFile("flat_", ".pdf", FileSource.cacheDir(app));
                 if (r.temp != null) {
                     in = new FileInputStream(r.temp);
                 } else {
@@ -401,8 +414,8 @@ public final class ViewerActivity extends Activity {
                     if (pfd == null) throw new IOException("Cannot open");
                     in = new FileInputStream(pfd.getFileDescriptor());
                 }
-                res = PdfAnnotations.read(in.getChannel(), pageCount, out);
-                if (res != null && res.flattened != null) {
+                res = PdfAnnotations.read(in.getChannel(), pageCount, out, cancelled);
+                if (res != null && res.flattened != null && !cancelled.get()) {
                     flat = PdfEngine.open(ParcelFileDescriptor.open(res.flattened, ParcelFileDescriptor.MODE_READ_ONLY));
                     if (flat.pageCount != pageCount) {
                         flat.close();
@@ -443,7 +456,10 @@ public final class ViewerActivity extends Activity {
                     pdfView.replaceEngine(engine, result.changed);
                     old.close();
                 }
-                if (result != null) pdfView.setLinks(result.links, this::confirmLink);
+                if (result != null) {
+                    pdfView.setLinks(result.links, this::confirmLink);
+                    if (result.lowSpace) Toast.makeText(this, R.string.pdf_annotation_space, Toast.LENGTH_LONG).show();
+                }
             });
         });
     }
@@ -1082,6 +1098,7 @@ public final class ViewerActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        cancelled.set(true);
         if (pdfView != null) pdfView.release();
         if (docPages != null) docPages.release();
         if (docAdapter != null) docAdapter.release();

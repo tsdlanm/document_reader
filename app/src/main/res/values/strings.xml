@@ -9,6 +9,8 @@
     <string name="clear_recent">Clear list</string>
     <string name="error_no_picker">No file picker is available on this device.</string>
     <string name="error_open">This file could not be opened. It may be damaged.</string>
+    <string name="error_cache_space">Not enough storage for a temporary copy. Free up space and try again.</string>
+    <string name="pdf_annotation_space">Low storage. Some PDF annotations or signatures may not be visible.</string>
     <string name="error_unsupported">This file type is not supported. Supported: PDF, Word (.docx), Excel (.xlsx) and PowerPoint (.pptx).</string>
     <string name="error_legacy_doc">Old Word files (.doc) are not supported yet. Save the file as .docx and try again.</string>
     <string name="error_legacy_ppt">Old PowerPoint files (.ppt) are not supported yet. Save the file as .pptx and try again.</string>

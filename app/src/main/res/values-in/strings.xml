@@ -9,6 +9,8 @@
     <string name="clear_recent">Kosongkan daftar</string>
     <string name="error_no_picker">Tidak ada pemilih file di perangkat ini.</string>
     <string name="error_open">File ini tidak dapat dibuka. Mungkin file rusak.</string>
+    <string name="error_cache_space">Ruang penyimpanan tidak cukup untuk salinan sementara. Kosongkan ruang lalu coba lagi.</string>
+    <string name="pdf_annotation_space">Ruang penyimpanan terbatas. Sebagian anotasi atau tanda tangan PDF mungkin tidak terlihat.</string>
     <string name="error_unsupported">Jenis file ini tidak didukung. Yang didukung: PDF, Word (.docx), Excel (.xlsx), dan PowerPoint (.pptx).</string>
     <string name="error_legacy_doc">File Word lama (.doc) belum didukung. Simpan ulang sebagai .docx lalu coba lagi.</string>
     <string name="error_legacy_ppt">File PowerPoint lama (.ppt) belum didukung. Simpan ulang sebagai .pptx lalu coba lagi.</string>

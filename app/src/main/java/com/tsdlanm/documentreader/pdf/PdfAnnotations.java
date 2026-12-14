@@ -1,5 +1,7 @@
 package com.tsdlanm.documentreader.pdf;
 
+import com.tsdlanm.documentreader.util.CacheSpace;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -16,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Annotations, which {@link android.graphics.pdf.PdfRenderer} never draws: signature stamps and
@@ -48,6 +51,7 @@ public final class PdfAnnotations {
     public static final class Result {
         /** Copy of the document with the annotations in the page content, or null if none are drawn. */
         public File flattened;
+        public boolean lowSpace;
         /** Pages that look different in {@link #flattened}. */
         public boolean[] changed;
         /** Links of each page, null where a page has none. */
@@ -74,7 +78,13 @@ public final class PdfAnnotations {
      * be read this way (damaged, encrypted, or counted differently): it is then shown as is.
      */
     public static Result read(FileChannel in, int pageCount, File out) {
+        return read(in, pageCount, out, new AtomicBoolean());
+    }
+
+    public static Result read(FileChannel in, int pageCount, File out, AtomicBoolean cancelled) {
         try {
+            CacheSpace space = new CacheSpace(out.getAbsoluteFile().getParentFile(), cancelled);
+            space.checkCancelled();
             PdfFile f = new PdfFile(in);
             if (f.trailer.containsKey("Encrypt")) return null;
             Map<String, Object> root = f.dict(f.trailer.get("Root"));
@@ -92,6 +102,7 @@ public final class PdfAnnotations {
             Map<Integer, Map<String, Object>> edits = new LinkedHashMap<>();
             Map<Integer, String> contents = new HashMap<>();
             for (int i = 0; i < pageCount; i++) {
+                space.checkCancelled();
                 Page p = pages.get(i);
                 if (p.dict == null) continue;
                 List<Object> annots = f.array(p.dict.get("Annots"));
@@ -113,8 +124,15 @@ public final class PdfAnnotations {
                 r.changed[i] = true;
             }
             if (!edits.isEmpty()) {
-                write(in, f, pages, edits, contents, out);
-                r.flattened = out;
+                try {
+                    write(in, f, pages, edits, contents, out, space);
+                    r.flattened = out;
+                } catch (CacheSpace.LowSpace e) {
+                    // Links still work on the original PDF.
+                    r.lowSpace = true;
+                    //noinspection ResultOfMethodCallIgnored
+                    out.delete();
+                }
             }
             return r;
         } catch (IOException | RuntimeException | OutOfMemoryError e) {
@@ -338,13 +356,15 @@ public final class PdfAnnotations {
     }
 
     private static void write(FileChannel in, PdfFile f, List<Page> pages, Map<Integer, Map<String, Object>> edits,
-                              Map<Integer, String> contents, File out) throws IOException {
-        FileOutputStream os = new FileOutputStream(out);
-        try {
+                              Map<Integer, String> contents, File out, CacheSpace space) throws IOException {
+        long size = in.size();
+        space.require(size);
+        try (FileOutputStream os = new FileOutputStream(out)) {
             FileChannel oc = os.getChannel();
-            long size = in.size();
             for (long done = 0; done < size; ) {
-                long n = in.transferTo(done, size - done, oc);
+                int amount = (int) Math.min(CacheSpace.MIB, size - done);
+                space.beforeWrite(amount);
+                long n = in.transferTo(done, amount, oc);
                 if (n <= 0) throw new IOException("Copy failed");
                 done += n;
             }
@@ -360,6 +380,7 @@ public final class PdfAnnotations {
             xref.put(open, new long[]{size + b.size(), 0});
             stream(b, open, "q\n");
             for (Map.Entry<Integer, Map<String, Object>> e : edits.entrySet()) {
+                space.checkCancelled();
                 Page p = pages.get(e.getKey());
                 Map<String, Object> page = e.getValue();
                 int drawn = next++;
@@ -433,9 +454,8 @@ public final class PdfAnnotations {
                 ascii(b, "\n");
             }
             ascii(b, "startxref\n" + xrefAt + "\n%%EOF\n");
+            space.require(b.size());
             b.writeTo(os);
-        } finally {
-            os.close();
         }
     }
 
