@@ -273,11 +273,8 @@ public final class ViewerActivity extends Activity {
     }
 
     private static void readFirstBatch(Loaded r) throws IOException, org.xmlpull.v1.XmlPullParserException {
-        int count = r.batchSize;
-        if (r.type == DocumentType.PPTX && r.position.index > 0 && !r.position.readingMode) {
-            count = Math.max(count, r.position.index + 1);
-        }
-        r.doc = r.reader.next(count);
+        // A bookmark must not turn a six-slide first batch into a 500-slide parse.
+        r.doc = r.reader.next(r.batchSize);
         if (!r.reader.hasMore()) {
             r.reader.close();
             r.reader = null;
@@ -659,7 +656,16 @@ public final class ViewerActivity extends Activity {
             docList.setSelection(Math.min(resumeIndex, Math.max(0, docAdapter.getCount() - 1)));
         } else if (docPages != null) {
             if (docPages.getWidth() == 0 || docPages.getHeight() == 0) return;
-            if (docPages.getPageCount() <= resumeIndex && !layoutDone) return;
+            if (!docPages.canRestorePage(resumeIndex)) {
+                if (!layoutDone || readingMore) return;
+                if (loaded.reader != null) {
+                    progress.setVisibility(View.VISIBLE);
+                    progress.bringToFront();
+                    readMore();
+                    return;
+                }
+            }
+            if (!finishForJump && !finishForPages) progress.setVisibility(View.GONE);
             docPages.goToPage(Math.min(resumeIndex, docPages.getPageCount() - 1));
         } else return;
         resumeIndex = 0;
@@ -734,6 +740,11 @@ public final class ViewerActivity extends Activity {
             toggleDocMode();
         }
         if (docList != null && resumeIndex > 0) docList.post(this::restoreDocumentPosition);
+        if (docPages != null && resumeIndex > 0) {
+            restoreDocumentPosition();
+            // An in-flight read owns the cursor. A null reader here does not mean EOF.
+            if (readingMore) return;
+        }
         updatePageSubtitle();
         if (loaded.reader == null) {
             progress.setVisibility(View.GONE);

@@ -84,7 +84,8 @@ public final class DocPageView extends View {
     /** Bumped when the bitmap size changes; results of older renders are dropped. */
     private volatile int renderGeneration;
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private float[] tops = new float[0];
+    private final PageStrip strip = new PageStrip();
+    private float widest = 1;
     private float contentH;
     private int viewW, viewH;
     private float zoom = 1f, sx, sy;
@@ -214,6 +215,8 @@ public final class DocPageView extends View {
         this.layout = layout;
         this.zip = zip;
         pages.clear();
+        widest = 1;
+        strip.reset(gap);
         dropBitmaps();
         layoutPages();
         invalidate();
@@ -224,6 +227,7 @@ public final class DocPageView extends View {
         if (layout == null || more.isEmpty()) return;
         int index = pages.size();
         for (PageLayout.Page page : more) {
+            widest = Math.max(widest, page.width);
             if (index < visibleFirst - 3 || index > visibleLast + 3) page.releaseLayout();
             index++;
         }
@@ -244,10 +248,14 @@ public final class DocPageView extends View {
         return Math.max(0, currentPage);
     }
 
+    public boolean canRestorePage(int index) {
+        return strip.ready(index, zoom, topInset, viewH);
+    }
+
     public void goToPage(int index) {
-        if (layout == null || index < 0 || index >= tops.length) return;
+        if (layout == null || index < 0 || index >= strip.size()) return;
         scroller.forceFinished(true);
-        sy = (tops[index] - gap) * zoom - topInset;
+        sy = strip.target(index, zoom, topInset, viewH);
         clampScroll();
         invalidate();
     }
@@ -304,19 +312,14 @@ public final class DocPageView extends View {
 
     private void layoutPages() {
         if (layout == null || viewW == 0) return;
-        float maxW = 1;
-        for (PageLayout.Page p : pages) maxW = Math.max(maxW, p.width);
-        float newFit = (viewW - 2 * gap) / maxW;
-        // Bitmaps are made for one scale; a new scale (rotation, a wider page) needs new ones.
-        if (newFit != fit) dropBitmaps();
-        fit = newFit;
-        tops = new float[pages.size()];
-        float y = gap;
-        for (int i = 0; i < pages.size(); i++) {
-            tops[i] = y;
-            y += pages.get(i).height * fit + gap;
+        float newFit = (viewW - 2 * gap) / widest;
+        if (newFit != fit) {
+            dropBitmaps();
+            fit = newFit;
+            strip.reset(gap);
         }
-        contentH = y;
+        for (int i = strip.size(); i < pages.size(); i++) strip.append(pages.get(i).height * fit);
+        contentH = strip.height();
         clampScroll();
     }
 
@@ -335,24 +338,14 @@ public final class DocPageView extends View {
     }
 
     private int pageAt(float y) {
-        int lo = 0, hi = tops.length - 1, ans = 0;
-        while (lo <= hi) {
-            int mid = (lo + hi) >>> 1;
-            if (tops[mid] <= y) {
-                ans = mid;
-                lo = mid + 1;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        return ans;
+        return strip.pageAt(y);
     }
 
     // --------------------------------------------------------------- drawing
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (layout == null || tops.length == 0) return;
+        if (layout == null || strip.size() == 0) return;
         float scale = fit * zoom;
         drawScale = scale;
         int first = pageAt(sy / zoom);
@@ -366,6 +359,9 @@ public final class DocPageView extends View {
         }
         visibleFirst = first;
         visibleLast = last;
+        // A portrait screen may span four landscape slides. Do not insert previews
+        // that will immediately evict another visible slide and schedule a redraw.
+        boolean previewsFit = previewsFit(first, last);
         boolean atFit = zoom <= 1.01f;
         // While a pinch or zoom animation runs, stretched bitmaps keep it smooth.
         boolean zooming = scaling || (zoomAnimator != null && zoomAnimator.isRunning());
@@ -373,14 +369,14 @@ public final class DocPageView extends View {
             PageLayout.Page page = pages.get(i);
             float w = page.width * scale, h = page.height * scale;
             float left = (viewW * zoom - w) / 2f - sx;
-            float top = tops[i] * zoom - sy;
+            float top = strip.top(i) * zoom - sy;
             rect.set(left, top, left + w, top + h);
             Bitmap cached = atFit || zooming ? pageBitmaps.get(i) : null;
-            boolean useTiles = !atFit || pageScale(page) < fit;
+            boolean useTiles = !atFit || !previewsFit || pageScale(page) < fit;
             if (cached != null && (zooming || !useTiles)) {
                 canvas.drawBitmap(cached, null, rect, bitmapPaint);
             } else if (useTiles) {
-                drawTiles(canvas, i, page, left, top, scale);
+                drawTiles(canvas, i, page, left, top, scale, previewsFit);
             } else {
                 canvas.drawRect(rect, white);
                 requestRender(i);
@@ -409,7 +405,7 @@ public final class DocPageView extends View {
                 canvas.restore();
             }
         }
-        if (atFit) {
+        if (atFit && previewsFit) {
             // Get the neighbours ready before they scroll into view.
             if (first > 0) requestRender(first - 1);
             if (last + 1 < pages.size()) requestRender(last + 1);
@@ -456,7 +452,8 @@ public final class DocPageView extends View {
      * Zoomed in: the page is cut into tiles drawn sharp at this zoom on the render thread. Until a
      * tile is ready, the fit-to-width page bitmap stretched underneath stands in for it.
      */
-    private void drawTiles(Canvas canvas, int index, PageLayout.Page page, float left, float top, float scale) {
+    private void drawTiles(Canvas canvas, int index, PageLayout.Page page, float left, float top, float scale,
+                           boolean previewsFit) {
         int z = Math.round(zoom * 1000);
         if (z != tileZoom) {
             tileZoom = z;
@@ -468,7 +465,7 @@ public final class DocPageView extends View {
         if (base != null) canvas.drawBitmap(base, null, rect, bitmapPaint);
         else {
             canvas.drawRect(rect, white);
-            requestRender(index);
+            if (previewsFit) requestRender(index);
         }
         float pw = page.width * scale, ph = page.height * scale;
         int tx0 = Math.max(0, (int) Math.floor(-left / TILE));
@@ -503,7 +500,9 @@ public final class DocPageView extends View {
             }
             Bitmap bmp;
             try {
-                bmp = Bitmap.createBitmap(TILE, TILE, Bitmap.Config.ARGB_8888);
+                int w = Math.min(TILE, (int) Math.ceil(page.width * scale) - tx * TILE);
+                int h = Math.min(TILE, (int) Math.ceil(page.height * scale) - ty * TILE);
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
             } catch (OutOfMemoryError e) {
                 Tasks.main(() -> tileRequests.remove(key));
                 return;
@@ -527,6 +526,16 @@ public final class DocPageView extends View {
                 invalidate();
             });
         });
+    }
+
+    private boolean previewsFit(int first, int last) {
+        long available = pageBitmaps.maxSize();
+        for (int i = first; i <= last; i++) {
+            PageLayout.Page page = pages.get(i);
+            available -= PageStrip.previewKb(page.width, page.height, pageScale(page));
+            if (available < 0) return false;
+        }
+        return true;
     }
 
     /** Do not let speculative renders evict a page the user is reading. */
@@ -719,12 +728,12 @@ public final class DocPageView extends View {
 
     /** Text position nearest to a point on the screen, or null when there is no text near it. */
     private Pos hit(float vx, float vy) {
-        if (layout == null || tops.length == 0) return null;
+        if (layout == null || strip.size() == 0) return null;
         float scale = fit * zoom;
         int pageIndex = pageAt((vy + sy) / zoom);
         PageLayout.Page page = pages.get(pageIndex);
         float left = (viewW * zoom - page.width * scale) / 2f - sx;
-        float top = tops[pageIndex] * zoom - sy;
+        float top = strip.top(pageIndex) * zoom - sy;
         float ux = (vx - left) / scale, uy = (vy - top) / scale;
         int best = -1;
         float bestDist = Float.MAX_VALUE;
@@ -776,7 +785,7 @@ public final class DocPageView extends View {
         PageLayout.Page page = pages.get(p.page);
         PageLayout.TextItem t = item(p);
         float left = (viewW * zoom - page.width * scale) / 2f - sx;
-        float top = tops[p.page] * zoom - sy;
+        float top = strip.top(p.page) * zoom - sy;
         int line = t.layout().getLineForOffset(p.offset);
         // An offset at the very end of a line belongs visually to that line, not the next.
         if (line > t.first && p.offset == t.layout().getLineStart(line) && p == selEnd) line--;

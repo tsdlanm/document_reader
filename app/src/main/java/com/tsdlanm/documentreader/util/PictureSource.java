@@ -20,12 +20,21 @@ public final class PictureSource {
     private String part;
     private BitmapRegionDecoder decoder;
     private byte[] vector;
+    private Bitmap fallback;
+    private int fallbackWidth;
 
     public void clear() {
         if (decoder != null) decoder.recycle();
         decoder = null;
         vector = null;
+        releaseFallback();
         part = null;
+    }
+
+    private void releaseFallback() {
+        if (fallback != null) fallback.recycle();
+        fallback = null;
+        fallbackWidth = 0;
     }
 
     @SuppressWarnings("deprecation") // The stream overload with a boolean also works on API 23–30.
@@ -76,8 +85,17 @@ public final class PictureSource {
                 bounds.set(bounds.left * sx, bounds.top * sy, bounds.right * sx, bounds.bottom * sy);
                 return paintBitmap(canvas, Metafile.render(vector, w, h, bounds), visible, paint);
             }
-            Bitmap bitmap = ZipImages.decodeFallback(zip, name, Math.max(1, Math.round(full.width() * scale)));
-            return paintBitmap(canvas, bitmap, full, paint);
+            // Adjacent tiles of a legacy image share one decode on this worker.
+            // A larger zoom always requests source detail again.
+            int width = Math.max(1, Math.round(full.width() * scale));
+            if (width > fallbackWidth || width * 2L < fallbackWidth) {
+                releaseFallback();
+                fallback = ZipImages.decodeFallback(zip, name, width);
+                fallbackWidth = width;
+            }
+            if (fallback == null) return false;
+            canvas.drawBitmap(fallback, null, full, paint);
+            return true;
         } catch (IOException | RuntimeException | OutOfMemoryError ex) {
             clear();
             return false;

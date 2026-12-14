@@ -33,8 +33,7 @@ public final class ZipImages {
         return decodeWhole(zip, part, targetW, pixelLimit(cacheKb), cacheKb * 1024L);
     }
 
-    /** Legacy formats without a region decoder. This bitmap is discarded immediately
-     * after painting. It does not have to fit a thumbnail cache. */
+    /** One bounded, worker-owned bitmap for formats without region decoding. */
     static Bitmap decodeFallback(ZipFile zip, String part, int targetW) {
         long bytes = Math.min(64L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6);
         return decodeWhole(zip, part, targetW, (int) (bytes / 4), bytes);
