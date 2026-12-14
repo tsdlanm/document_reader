@@ -23,6 +23,7 @@
     <string name="slide_of">Slide %1$d dari %2$d</string>
     <string name="go_to_page">Ke halaman</string>
     <string name="page_hint">1 – %d</string>
+    <string name="slide_number">Nomor slide</string>
     <string name="text_bigger">A+</string>
     <string name="text_smaller">A−</string>
     <string name="empty_document">Dokumen ini tidak berisi teks.</string>
