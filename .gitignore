@@ -3,6 +3,8 @@ build/
 /local.properties
 /keystore.properties
 /keystore/release*
+*.jks
+*.p12
 *.iml
 .idea/
 .DS_Store

@@ -11,7 +11,13 @@ Aplikasi Android yang sangat ringan untuk **membaca** dokumen. Ukurannya sekitar
 
 **Memperbarui:** unduh APK versi terbaru dengan cara yang sama lalu pasang di atas aplikasi yang lama. Daftar file terbaru tidak hilang.
 
-**Catatan:** APK ini ditandatangani dengan kunci pengembangan. Kalau suatu saat rilis berikutnya memakai kunci resmi, aplikasi lama perlu dihapus dulu sebelum memasang versi baru.
+**Pergantian kunci.** Jika versi lama memakai kunci pengembangan dan APK baru memakai kunci rilis pribadi, Android akan menolak pembaruan langsung. Menghapus aplikasi lama sebelum memasang APK baru akan menghapus data lokal aplikasi, termasuk daftar file terbaru.
+
+## Membuat APK rilis
+
+Jalankan `./gradlew assembleRelease` (Windows PowerShell memakai `.\gradlew.bat assembleRelease`). Gradle mencari `keystore.properties` di direktori proyek, lalu di `~/.android/document-reader-release/`. File ini berisi `storeFile` (jalur ke keystore), `storePassword`, `keyAlias`, dan `keyPassword`. Simpan cadangan terenkripsi keystore dan konfigurasi di luar Git. Gunakan kembali kunci yang sama untuk pembaruan.
+
+Tanpa konfigurasi kunci, Gradle menghasilkan `app-release-unsigned.apk`. Untuk pengujian tanpa kunci rilis, gunakan `assembleDebug`.
 
 ## File yang bisa dibuka
 

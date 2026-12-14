@@ -4,13 +4,11 @@ plugins {
     id("com.android.application")
 }
 
-// Optional release key for publishing. Create keystore.properties in the
-// project root (it is git-ignored) with storeFile, storePassword, keyAlias
-// and keyPassword. Without it, release builds are signed with the shared
-// debug key so they can still be installed for testing.
+// Keep signing credentials outside Git. CI without a key builds an unsigned APK.
 val releaseProps = Properties().apply {
-    val f = rootProject.file("keystore.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    val config = rootProject.file("keystore.properties").takeIf { it.isFile }
+        ?: File(System.getProperty("user.home"), ".android/document-reader-release/keystore.properties")
+    if (config.isFile) config.inputStream().use { load(it) }
 }
 
 android {
@@ -55,7 +53,6 @@ android {
                 "proguard-rules.pro"
             )
             signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
         }
     }
 
